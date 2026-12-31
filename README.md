@@ -10,6 +10,8 @@
 [![Linux io_uring](https://img.shields.io/badge/Kernel-Linux%20io__uring%20(5.8%2B)-green.svg?logo=linux)](https://kernel.dk/io_uring.pdf)
 [![Protocol](https://img.shields.io/badge/Protocol-RESP2%20%2F%20RESP3-red.svg?logo=redis)](https://redis.io/docs/reference/protocol-spec/)
 
+**[Live Docs &amp; Benchmarks](https://developer-yasir.github.io/velocitydb/)** · **[Releases](https://github.com/developer-yasir/velocitydb/releases/tag/latest)** · **[Machine Summary (`llms.txt`)](llms.txt)**
+
 </div>
 
 ---

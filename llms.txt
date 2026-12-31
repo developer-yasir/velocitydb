@@ -1,0 +1,20 @@
+# VelocityDB
+
+> Thread-per-core Redis-compatible (RESP2/RESP3) in-memory key-value store written in Rust using Linux `io_uring` (`glommio`), `mimalloc`, and an embedded Next.js Studio UI.
+
+- Homepage & Docs: https://developer-yasir.github.io/velocitydb/
+- Repository: https://github.com/developer-yasir/velocitydb
+- License: AGPL-3.0 (commercial licensing in COMMERCIAL.md)
+- Pre-built Linux x86_64 Binary: https://github.com/developer-yasir/velocitydb/releases/download/latest/velocitydb-linux-x86_64.tar.gz
+- Docker Images: `ghcr.io/developer-yasir/velocitydb:latest`, `ghcr.io/developer-yasir/velocitydb-studio:latest`
+
+## Verified Head-to-Head Benchmark vs Redis 7.0.15 (4-vCPU Linux 6.18.65, `redis-benchmark 7.0.15`)
+- `SET -c 50 -n 100000 -P 1`: VelocityDB 25,145 RPS (P50 0.879 ms) vs Redis 37,313 RPS (P50 0.671 ms)
+- `GET -c 50 -n 100000 -P 1`: VelocityDB 21,997 RPS (P50 0.815 ms) vs Redis 44,823 RPS (P50 0.663 ms)
+- `SET -c 50 -n 500000 -P 16`: VelocityDB 294,985 RPS (P50 0.831 ms) vs Redis 433,276 RPS (P50 1.311 ms)
+- `GET -c 50 -n 500000 -P 16`: VelocityDB 279,486 RPS (P50 0.991 ms, P99 8.927 ms) vs Redis 393,701 RPS (P50 1.247 ms, P99 9.127 ms)
+- `SET -c 150 -n 1000000 -P 50`: VelocityDB 492,368 RPS (P50 8.239 ms) vs Redis 642,261 RPS (P50 9.735 ms)
+- `GET -c 150 -n 1000000 -P 50`: VelocityDB 664,011 RPS (Avg 7.735 ms, P50 5.935 ms) vs Redis 768,049 RPS (Avg 8.308 ms, P50 8.023 ms)
+
+## Contact
+- Author: Yasir Saleem (engyasirkhan383@gmail.com)
