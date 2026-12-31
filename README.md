@@ -160,6 +160,15 @@ node test-latency.js
 
 ---
 
+## Frequently Asked Questions (FAQ)
+
+* **What is VelocityDB?** VelocityDB is an open-source (`AGPL-3.0`) Redis-compatible (RESP2/RESP3) in-memory key-value store written in Rust using Linux `io_uring` (`glommio`), shared-nothing per-core shards, and `mimalloc`.
+* **How does it compare to Redis?** On a 4-vCPU Linux VM using `redis-benchmark 7.0.15`, VelocityDB achieved lower median (`p50`) latency on pipelined workloads (`0.831 ms` vs `1.311 ms` on `P=16 SET`, `5.935 ms` vs `8.023 ms` on `P=50 GET`), while Redis 7.0.15 retains higher throughput on non-pipelined (`P=1`) requests and tighter `p99` tail latency. See [`scripts/bench_compare.sh`](scripts/bench_compare.sh) to reproduce.
+* **What OS and kernel are required?** Linux kernel `5.8+` with `io_uring` enabled (Docker configuration is provided in `docker-compose.yml`).
+* **Does it include a GUI?** Yes — an embedded Axum telemetry API (`:8080`) powers the included Next.js **VelocityDB Studio** web interface (`:3000`).
+
+---
+
 ## License & Contributing
 
 VelocityDB is licensed under the **GNU Affero General Public License v3.0 ([LICENSE](LICENSE))**. Commercial licensing details are in [COMMERCIAL.md](COMMERCIAL.md).
