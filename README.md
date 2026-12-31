@@ -86,18 +86,42 @@ cargo build --release --bin velocitydb
 
 ---
 
-## Quick Start
+## Quick Start (Run in Seconds)
 
-### Option 1: Build & Run from Source (Linux Kernel >= 5.8)
+### Option 1: Docker Compose — Engine + Next.js Studio (Pre-built Images, No Compile)
+
+```bash
+curl -O https://raw.githubusercontent.com/developer-yasir/velocitydb/main/docker-compose.yml
+docker compose up -d
+```
+
+Or run only the standalone database container:
+
+```bash
+docker run -d --name velocitydb --privileged \
+  -p 6379:6379 -p 8080:8080 \
+  ghcr.io/developer-yasir/velocitydb:latest
+```
+
+* **RESP Server:** `localhost:6379`
+* **Management HTTP / WebSocket API:** `http://localhost:8080`
+* **VelocityDB Studio UI:** `http://localhost:3000`
+
+*(Note: `io_uring` inside Docker requires `--privileged` or `seccomp:unconfined` + `memlock` ulimits, already configured in `docker-compose.yml`.)*
+
+### Option 2: Pre-built Linux Binary (No Docker, No Rust Compile)
+
+```bash
+curl -fsSL https://github.com/developer-yasir/velocitydb/releases/download/latest/velocitydb-linux-x86_64.tar.gz | tar -xz
+./velocitydb 0.0.0.0:6379
+```
+
+### Option 3: Build from Source (Linux Kernel >= 5.8)
 
 ```bash
 git clone https://github.com/developer-yasir/velocitydb.git
 cd velocitydb
-
-# Build optimized release binary
 cargo build --release --bin velocitydb
-
-# Launch engine (RESP :6379, Studio API :8080)
 ./target/release/velocitydb 0.0.0.0:6379
 ```
 
@@ -107,18 +131,6 @@ Verify it is running:
 redis-cli -p 6379 PING
 curl -s http://localhost:8080/api/health
 ```
-
-### Option 2: Docker Compose (Engine + Next.js Studio)
-
-```bash
-docker compose up -d
-```
-
-- **RESP Server:** `localhost:6379`
-- **Management HTTP / WebSocket API:** `http://localhost:8080`
-- **VelocityDB Studio UI:** `http://localhost:3000`
-
-*(Note: `io_uring` inside Docker requires `--privileged` or `seccomp:unconfined` + `memlock` ulimits, already configured in `docker-compose.yml`.)*
 
 ---
 

@@ -42,6 +42,7 @@ services:
   # 2. VelocityDB Studio (Next.js Standalone Dark-Mode GUI)
   # ============================================================================
   velocitydb-studio:
+    image: ghcr.io/developer-yasir/velocitydb-studio:latest
     build:
       context: ./studio
       dockerfile: Dockerfile

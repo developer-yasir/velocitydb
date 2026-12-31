@@ -6,12 +6,15 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -27,3 +30,20 @@ jobs:
           cargo test --test stress_test
       - name: Build release binary
         run: cargo build --release --bin velocitydb
+      - name: Package release binary
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          mkdir -p dist
+          strip target/release/velocitydb
+          cp target/release/velocitydb dist/
+          tar -czf velocitydb-linux-x86_64.tar.gz -C dist velocitydb
+          sha256sum velocitydb-linux-x86_64.tar.gz > velocitydb-linux-x86_64.tar.gz.sha256
+      - name: Publish rolling latest release
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Pre-built Binary (Linux x86_64)
+          files: |
+            velocitydb-linux-x86_64.tar.gz
+            velocitydb-linux-x86_64.tar.gz.sha256
