@@ -59,44 +59,35 @@ impl Default for TelemetryData {
                     .unwrap_or(16)
             });
 
-        let per_core_ops = if num_shards > 0 {
-            1_642_890 / (num_shards as u64)
-        } else {
-            102_500
-        };
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let total_keys = 1_489_203;
-        let per_core_keys = total_keys / num_shards.max(1);
-
         let cpu_cores = (0..num_shards)
             .map(|i| CoreTelemetryDto {
                 core_id: i,
-                cpu_percent: 65,
-                load_percent: 65,
-                ops_sec: per_core_ops,
-                sqe_depth: 32,
-                cqe_pending: 4,
-                keys_count: per_core_keys,
+                cpu_percent: 0,
+                load_percent: 0,
+                ops_sec: 0,
+                sqe_depth: 0,
+                cqe_pending: 0,
+                keys_count: 0,
                 is_leader: i == 0,
             })
             .collect();
 
         Self {
             timestamp_ms: now_ms,
-            rps: 1_642_890,
-            p50_latency_micros: 14.2,
-            p99_latency_micros: 18.1,
-            memory_bytes: 2 * 1024 * 1024,
-            used_memory_bytes: 2 * 1024 * 1024,
-            max_memory_bytes: 2 * 1024 * 1024,
-            eviction_count: 43_740,
-            active_connections: 10_482,
-            total_keys,
+            rps: 0,
+            p50_latency_micros: 0.0,
+            p99_latency_micros: 0.0,
+            memory_bytes: 0,
+            used_memory_bytes: 0,
+            max_memory_bytes: 0,
+            eviction_count: 0,
+            active_connections: 0,
+            total_keys: 0,
             cluster_state: "ok".to_string(),
             cluster_slots_assigned: 16_384,
             cpu_cores,

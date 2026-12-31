@@ -197,7 +197,7 @@ export const LiveRpsChart = memo(function LiveRpsChart({
                       <div className="flex items-baseline justify-between gap-6 mt-1">
                         <span className="text-zinc-300">P99 Latency:</span>
                         <span className="text-emerald-400 font-bold">
-                          {(typeof p.latencyMicros === "number" && !isNaN(p.latencyMicros) ? p.latencyMicros : 18.1).toFixed(1)} µs
+                          {(typeof p.latencyMicros === "number" && !isNaN(p.latencyMicros) ? p.latencyMicros : 0.0).toFixed(1)} µs
                         </span>
                       </div>
                       <div className="flex items-baseline justify-between gap-6 mt-1 text-[10px] text-zinc-400">
@@ -237,8 +237,8 @@ export const LiveRpsChart = memo(function LiveRpsChart({
         </div>
 
         <div className="flex items-center gap-1.5 text-zinc-400 text-[11px]">
-          <span>Linear Scaling:</span>
-          <strong className="text-white">16 Cores Pinned</strong>
+          <span>Architecture:</span>
+          <strong className="text-white">Thread-per-Core Sharded</strong>
         </div>
       </div>
     </div>

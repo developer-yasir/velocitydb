@@ -24,23 +24,23 @@ export interface MetricCardsProps {
 export const MetricCards = memo(function MetricCards({
   currentRps: _currentRps,
   currentLatency,
-  p50Latency = 14.2,
+  p50Latency = 0,
   activeConnections,
   evictionCount,
-  usedMemoryBytes = 2 * 1024 * 1024,
-  maxMemoryBytes = 2 * 1024 * 1024,
+  usedMemoryBytes = 0,
+  maxMemoryBytes = 0,
 }: MetricCardsProps) {
-  const safeUsedBytes = typeof usedMemoryBytes === "number" && !isNaN(usedMemoryBytes) ? usedMemoryBytes : 2097152;
-  const safeMaxBytes = typeof maxMemoryBytes === "number" && !isNaN(maxMemoryBytes) ? maxMemoryBytes : 2097152;
+  const safeUsedBytes = typeof usedMemoryBytes === "number" && !isNaN(usedMemoryBytes) ? usedMemoryBytes : 0;
+  const safeMaxBytes = typeof maxMemoryBytes === "number" && !isNaN(maxMemoryBytes) ? maxMemoryBytes : 0;
   const usedMB = (safeUsedBytes / (1024 * 1024)).toFixed(2);
   const maxMB = (safeMaxBytes / (1024 * 1024)).toFixed(2);
   const memoryPercent = safeMaxBytes > 0
     ? Math.min(100, Math.max(2, (safeUsedBytes / safeMaxBytes) * 100))
-    : 99.8;
+    : 0;
 
-  const lat = typeof currentLatency === "number" && !isNaN(currentLatency) ? currentLatency : 18.1;
-  const p50 = typeof p50Latency === "number" && !isNaN(p50Latency) ? p50Latency : 14.2;
-  const latencyPercent = Math.min(100, Math.max(5, (lat / 25) * 100));
+  const lat = typeof currentLatency === "number" && !isNaN(currentLatency) ? currentLatency : 0;
+  const p50 = typeof p50Latency === "number" && !isNaN(p50Latency) ? p50Latency : 0;
+  const latencyPercent = Math.min(100, Math.max(0, (lat / 25) * 100));
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

@@ -4,7 +4,7 @@
  * VelocityDB Studio Network Routing Configuration.
  * 
  * Dynamically resolves the API and WebSocket host from the browser window's location.
- * This guarantees that whether loaded on localhost, AWS EC2 (e.g. 54.172.168.90),
+ * This guarantees that whether loaded on localhost, a cloud VM,
  * or behind a reverse proxy / custom domain, all connections target the correct machine.
  */
 

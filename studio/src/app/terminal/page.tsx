@@ -31,7 +31,7 @@ export default function TerminalPage() {
             <strong className="text-cyan-400">RESP2 / RESP3 Direct</strong>
           </div>
           <span className="text-zinc-600">|</span>
-          <span className="text-emerald-400 font-bold">P99: 18.1 µs</span>
+          <span className="text-emerald-400 font-bold">Live RESP Session</span>
         </div>
       </div>
 

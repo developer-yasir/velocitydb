@@ -116,26 +116,26 @@ export function useVelocityTelemetry(
 
           const p50 = typeof raw.p50_latency_micros === "number" && !isNaN(raw.p50_latency_micros)
             ? raw.p50_latency_micros
-            : 14.2;
+            : 0;
           const p99 = typeof raw.p99_latency_micros === "number" && !isNaN(raw.p99_latency_micros)
             ? raw.p99_latency_micros
-            : 18.1;
+            : 0;
 
-          const totalKeys = typeof raw.total_keys === "number" ? raw.total_keys : 1489203;
+          const totalKeys = typeof raw.total_keys === "number" ? raw.total_keys : 0;
           const rawCores: any[] = Array.isArray(raw.cpu_cores) ? raw.cpu_cores : [];
           const defaultKeysPerCore = Math.floor(totalKeys / Math.max(1, rawCores.length));
 
           const sanitizedCores: CoreTelemetryPayload[] = rawCores.map((c: any, idx: number) => {
-            const rawLoad = c.load_percent ?? c.cpu_percent ?? 50;
-            const safeLoad = typeof rawLoad === "number" && !isNaN(rawLoad) ? Math.round(rawLoad) : 50;
+            const rawLoad = c.load_percent ?? c.cpu_percent ?? 0;
+            const safeLoad = typeof rawLoad === "number" && !isNaN(rawLoad) ? Math.round(rawLoad) : 0;
 
             return {
               core_id: typeof c.core_id === "number" ? c.core_id : idx,
               cpu_percent: safeLoad,
               load_percent: safeLoad,
               ops_sec: typeof c.ops_sec === "number" && !isNaN(c.ops_sec) ? c.ops_sec : 0,
-              sqe_depth: typeof c.sqe_depth === "number" && !isNaN(c.sqe_depth) ? c.sqe_depth : 32,
-              cqe_pending: typeof c.cqe_pending === "number" && !isNaN(c.cqe_pending) ? c.cqe_pending : 4,
+              sqe_depth: typeof c.sqe_depth === "number" && !isNaN(c.sqe_depth) ? c.sqe_depth : 0,
+              cqe_pending: typeof c.cqe_pending === "number" && !isNaN(c.cqe_pending) ? c.cqe_pending : 0,
               keys_count: typeof c.keys_count === "number" && !isNaN(c.keys_count) ? c.keys_count : defaultKeysPerCore,
               is_leader: typeof c.is_leader === "boolean" ? c.is_leader : (c.core_id === 0 || idx === 0),
             };

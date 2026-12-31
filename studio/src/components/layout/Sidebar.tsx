@@ -170,7 +170,7 @@ export function Sidebar() {
               <span className="text-zinc-400 block text-[9px] uppercase">Engine Arch</span>
               <span className="text-zinc-300 font-bold flex items-center gap-1">
                 <Layers className="w-3 h-3 text-orange-400" />
-                io_uring 64C
+                io_uring Sharded
               </span>
             </div>
             <div>

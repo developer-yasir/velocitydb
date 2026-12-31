@@ -10,7 +10,6 @@ import {
   Users,
   Key,
   Mail,
-  Phone,
   Save,
   Check,
 } from "lucide-react";
@@ -132,8 +131,8 @@ export default function SettingsPage() {
             <span className="text-white font-bold text-sm">TLS13_AES_256_GCM_SHA384</span>
           </div>
           <div className="p-3 rounded-xl bg-[#0d121c] border border-white/[0.06]">
-            <span className="text-[10px] text-zinc-400 uppercase block">TLS P99 Latency SLA</span>
-            <span className="text-emerald-400 font-bold text-sm">18.1 µs (&lt; 5.0 ms SLA)</span>
+            <span className="text-[10px] text-zinc-400 uppercase block">Transport Mode</span>
+            <span className="text-emerald-400 font-bold text-sm">Async Non-Blocking TLS 1.3</span>
           </div>
         </div>
       </div>
@@ -153,7 +152,7 @@ export default function SettingsPage() {
         </div>
 
         <p className="text-xs font-mono text-zinc-300 leading-relaxed">
-          VelocityDB is dual-licensed. Commercial entities, banks, and closed-source startups requiring an exemption from AGPL v3 copyleft disclosure or 24/7 SLA enterprise support must acquire a Commercial License.
+          VelocityDB is dual-licensed under GNU AGPL v3.0 for open-source use, with commercial licensing available for closed-source deployments.
         </p>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 font-mono text-xs">
@@ -164,27 +163,10 @@ export default function SettingsPage() {
             <div>
               <span className="text-[10px] text-zinc-400 uppercase block">Commercial Inquiries</span>
               <a
-                href="mailto:engyasirsaleem@gmail.com"
+                href="mailto:engyasirkhan383@gmail.com"
                 className="text-white font-bold hover:text-cyan-400 transition-colors"
               >
-                engyasirsaleem@gmail.com
-              </a>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-3 p-3.5 rounded-xl bg-[#0d121c] border border-white/[0.06]">
-            <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-400">
-              <Phone className="w-4 h-4" />
-            </div>
-            <div>
-              <span className="text-[10px] text-zinc-400 uppercase block">Direct WhatsApp</span>
-              <a
-                href="https://wa.me/923298594228"
-                target="_blank"
-                rel="noreferrer"
-                className="text-white font-bold hover:text-emerald-400 transition-colors"
-              >
-                03298594228 (+92 329 8594228)
+                engyasirkhan383@gmail.com
               </a>
             </div>
           </div>

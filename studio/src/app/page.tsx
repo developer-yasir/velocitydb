@@ -45,13 +45,14 @@ export default function PulseDashboardPage() {
 
     const p50 = typeof telemetry?.p50_latency_micros === "number" && !isNaN(telemetry.p50_latency_micros)
       ? telemetry.p50_latency_micros
-      : 14.2;
+      : 0.0;
     const p99 = typeof telemetry?.p99_latency_micros === "number" && !isNaN(telemetry.p99_latency_micros)
       ? telemetry.p99_latency_micros
-      : 18.1;
+      : 0.0;
     const slots = telemetry?.cluster_slots_assigned ?? 16384;
-    const conns = telemetry?.active_connections ?? 10482;
-    const evicts = telemetry?.eviction_count ?? 43740;
+    const conns = telemetry?.active_connections ?? 0;
+    const evicts = telemetry?.eviction_count ?? 0;
+    const coreCount = telemetry?.cpu_cores?.length ?? 0;
 
     return [
       {
@@ -88,7 +89,7 @@ export default function PulseDashboardPage() {
         id: `tx-4-${telemetry?.timestamp_ms || Date.now()}`,
         timestamp: timeStr,
         cmd: "IO_URING",
-        key: `{kernel:shards}completion_cqe_16_cores`,
+        key: `{kernel:shards}completion_cqe_${coreCount}_cores`,
         slot: 16383,
         node: "node-01:6379",
         latencyMicros: p99,
@@ -98,12 +99,12 @@ export default function PulseDashboardPage() {
   }, [telemetry]);
 
   const currentRps = telemetry?.rps ?? 0;
-  const currentP99 = typeof telemetry?.p99_latency_micros === "number" ? telemetry.p99_latency_micros : 18.1;
-  const currentP50 = typeof telemetry?.p50_latency_micros === "number" ? telemetry.p50_latency_micros : 14.2;
+  const currentP99 = typeof telemetry?.p99_latency_micros === "number" ? telemetry.p99_latency_micros : 0;
+  const currentP50 = typeof telemetry?.p50_latency_micros === "number" ? telemetry.p50_latency_micros : 0;
   const activeConnections = telemetry?.active_connections ?? 0;
   const evictionCount = telemetry?.eviction_count ?? 0;
-  const usedMemoryBytes = telemetry?.used_memory_bytes ?? telemetry?.memory_bytes ?? 2097152;
-  const maxMemoryBytes = telemetry?.max_memory_bytes ?? 2097152;
+  const usedMemoryBytes = telemetry?.used_memory_bytes ?? telemetry?.memory_bytes ?? 0;
+  const maxMemoryBytes = telemetry?.max_memory_bytes ?? 0;
 
   return (
     <div className="space-y-8 animate-in fade-in duration-300">

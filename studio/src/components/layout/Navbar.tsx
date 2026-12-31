@@ -17,7 +17,7 @@ import { useVelocityTelemetry } from "@/hooks/useVelocityTelemetry";
 const CLUSTER_NODES: VelocityNode[] = [
   {
     id: "node-1",
-    name: "node-01.aws-us-east (Leader)",
+    name: "node-01.local (Leader)",
     host: "127.0.0.1",
     clientPort: 6379,
     busPort: 16379,
@@ -25,12 +25,12 @@ const CLUSTER_NODES: VelocityNode[] = [
     status: "online",
     slotsRange: "0 - 5461",
     assignedSlotsCount: 5462,
-    rssMemoryMB: 2.0,
-    coresCount: 64,
+    rssMemoryMB: 0,
+    coresCount: 4,
   },
   {
     id: "node-2",
-    name: "node-02.aws-us-east",
+    name: "node-02.local",
     host: "127.0.0.1",
     clientPort: 6380,
     busPort: 16380,
@@ -38,12 +38,12 @@ const CLUSTER_NODES: VelocityNode[] = [
     status: "online",
     slotsRange: "5462 - 10922",
     assignedSlotsCount: 5461,
-    rssMemoryMB: 2.0,
-    coresCount: 64,
+    rssMemoryMB: 0,
+    coresCount: 4,
   },
   {
     id: "node-3",
-    name: "node-03.aws-us-east",
+    name: "node-03.local",
     host: "127.0.0.1",
     clientPort: 6381,
     busPort: 16381,
@@ -51,8 +51,8 @@ const CLUSTER_NODES: VelocityNode[] = [
     status: "online",
     slotsRange: "10923 - 16383",
     assignedSlotsCount: 5461,
-    rssMemoryMB: 2.0,
-    coresCount: 64,
+    rssMemoryMB: 0,
+    coresCount: 4,
   },
 ];
 
@@ -70,10 +70,10 @@ export function Navbar() {
   const isConnected = connectionState === "connected";
   const p50 = typeof telemetry?.p50_latency_micros === "number" && !isNaN(telemetry.p50_latency_micros)
     ? telemetry.p50_latency_micros
-    : 14.2;
+    : 0.0;
   const p99 = typeof telemetry?.p99_latency_micros === "number" && !isNaN(telemetry.p99_latency_micros)
     ? telemetry.p99_latency_micros
-    : 18.1;
+    : 0.0;
   const p50Str = `${p50.toFixed(1)} µs`;
   const p99Str = `${p99.toFixed(1)} µs`;
 

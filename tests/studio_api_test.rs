@@ -21,24 +21,24 @@ async fn test_studio_telemetry_defaults_and_mutation() {
         let t = state.telemetry.read().await;
         assert_eq!(t.cluster_state, "ok");
         assert_eq!(t.cluster_slots_assigned, 16384);
-        assert_eq!(t.rps, 1642890);
-        assert_eq!(t.cpu_cores.len(), 16);
+        assert_eq!(t.rps, 0);
+        assert!(!t.cpu_cores.is_empty());
     }
 
-    // Mutate telemetry state (simulate 1.6M+ RPS engine load)
+    // Mutate telemetry state
     {
         let mut t = state.telemetry.write().await;
-        t.rps = 1685420;
-        t.p99_latency_micros = 17.4;
+        t.rps = 492368;
+        t.p99_latency_micros = 42.0;
         t.eviction_count += 100;
     }
 
     // Assert mutation visible through shared state
     {
         let t = state.telemetry.read().await;
-        assert_eq!(t.rps, 1685420);
-        assert_eq!(t.p99_latency_micros, 17.4);
-        assert_eq!(t.eviction_count, 43840);
+        assert_eq!(t.rps, 492368);
+        assert_eq!(t.p99_latency_micros, 42.0);
+        assert_eq!(t.eviction_count, 100);
     }
 }
 
