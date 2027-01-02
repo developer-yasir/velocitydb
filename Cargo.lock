@@ -1665,7 +1665,7 @@ checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "veldis"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "axum",
  "futures-lite",
@@ -1677,6 +1677,7 @@ dependencies = [
  "mlua",
  "parking_lot",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

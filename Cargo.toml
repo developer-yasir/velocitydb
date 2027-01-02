@@ -1,6 +1,6 @@
 [package]
 name = "veldis"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 authors = ["Yasir Saleem <engyasirkhan383@gmail.com>"]
 description = "High-performance multi-core Redis-compatible in-memory database in Rust (epoll, io_uring, Lua 5.4, HNSW Vector Search)"
@@ -30,6 +30,9 @@ socket2 = { version = "0.5", features = ["all"] }
 # Embedded sandboxed Lua 5.4 scripting runtime (EVAL / EVALSHA / redis.call)
 mlua = { version = "0.10", features = ["lua54", "vendored", "send"] }
 sha1 = "0.10"
+
+# Cryptographic primitives (already required by rustls; PBKDF2-HMAC-SHA256 & constant-time verify)
+ring = "0.17"
 
 # Async I/O extension traits (AsyncReadExt, AsyncWriteExt)
 futures-lite = "1.13"

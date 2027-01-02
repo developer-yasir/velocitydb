@@ -77,6 +77,11 @@ export function Navbar() {
   const p50Str = `${p50.toFixed(1)} µs`;
   const p99Str = `${p99.toFixed(1)} µs`;
 
+  const rssBytes = telemetry?.used_memory_bytes ?? telemetry?.memory_bytes ?? 0;
+  const rssMb = rssBytes > 0 ? `${(rssBytes / (1024 * 1024)).toFixed(2)} MB` : "--";
+  const slotsCount = telemetry?.cluster_slots_assigned ?? 0;
+  const clusterStatusLabel = telemetry?.cluster_state ? telemetry.cluster_state.toUpperCase() : "CONNECTING";
+
   return (
     <header className="sticky top-0 z-20 flex items-center justify-between h-16 px-6 border-b border-white/[0.08] bg-[#080a0f]/85 backdrop-blur-xl select-none">
       {/* Left: Quick Search / Command Palette Bar */}
@@ -94,10 +99,10 @@ export function Navbar() {
 
         {/* Cluster Topology Status Badge */}
         <div className="hidden lg:flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#111622] border border-white/[0.07] text-[11px] font-mono">
-          <span className="text-zinc-400">CLUSTER:</span>
-          <span className="text-cyan-400 font-bold">16,384 SLOTS</span>
+          <span className="text-zinc-400">TOPOLOGY:</span>
+          <span className="text-cyan-400 font-bold">{slotsCount > 0 ? `${slotsCount.toLocaleString()} SLOTS` : "STANDALONE"}</span>
           <span className="text-zinc-600">•</span>
-          <span className="text-emerald-400 font-semibold">100% HEALTHY</span>
+          <span className="text-emerald-400 font-semibold">{clusterStatusLabel}</span>
         </div>
       </div>
 
@@ -131,7 +136,7 @@ export function Navbar() {
           </span>
         </div>
 
-        {/* Latency and io_uring Engine Status Pill */}
+        {/* Latency and Engine Status Pill */}
         <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface border border-white/[0.08] text-xs font-mono">
           <Gauge className="w-3.5 h-3.5 text-cyan-400" />
           <span className="text-zinc-300 font-bold">{p50Str}</span>
@@ -139,7 +144,7 @@ export function Navbar() {
           <span className="text-zinc-600">•</span>
           <span className="text-[11px] text-cyan-400 font-semibold flex items-center gap-1">
             <Zap className="w-3 h-3 text-cyan-400" />
-            io_uring Active
+            v2.1 Telemetry
           </span>
         </div>
       </div>
@@ -182,7 +187,7 @@ export function Navbar() {
                     </div>
                     <div className="flex items-center justify-between text-[10px] text-zinc-400 mt-0.5">
                       <span>Slots: {node.slotsRange}</span>
-                      <span>{node.coresCount} Cores (Thread-per-core)</span>
+                      <span>{node.coresCount} Workers</span>
                     </div>
                   </button>
                 ))}
@@ -195,8 +200,8 @@ export function Navbar() {
         <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-surface border border-white/[0.08] text-xs font-mono">
           <HardDrive className="w-3.5 h-3.5 text-orange-400" />
           <span className="text-zinc-400 text-[11px]">RSS:</span>
-          <span className="text-orange-400 font-bold">2.00 MB</span>
-          <span className="text-[10px] text-zinc-400 font-semibold">(LRU CEILING)</span>
+          <span className="text-orange-400 font-bold">{rssMb}</span>
+          <span className="text-[10px] text-zinc-400 font-semibold">(LIVE)</span>
         </div>
 
         {/* Manual Poll Refresh Button */}

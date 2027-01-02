@@ -107,7 +107,10 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
     let num_shards = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8);
-    println!("[Hardware] Deploying {} Dedicated Thread-per-Core Shards", num_shards);
+    println!(
+        "[Hardware] Deploying {} Dedicated Thread-per-Core Shards",
+        num_shards
+    );
 
     let successful_ops = Arc::new(AtomicUsize::new(0));
     let dropped_ops = Arc::new(AtomicUsize::new(0));
@@ -176,7 +179,9 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
                     req_buf.extend_from_slice(b"\r\n$4\r\ntier\r\n$10\r\nenterprise\r\n");
 
                     // 3. PUBLISH market_feed <tick_data>
-                    req_buf.extend_from_slice(b"*3\r\n$7\r\nPUBLISH\r\n$11\r\nmarket_feed\r\n$12\r\ntick_payload\r\n");
+                    req_buf.extend_from_slice(
+                        b"*3\r\n$7\r\nPUBLISH\r\n$11\r\nmarket_feed\r\n$12\r\ntick_payload\r\n",
+                    );
 
                     // 4. ZSCORE leaderboard member_<client_id>
                     req_buf.extend_from_slice(b"*3\r\n$6\r\nZSCORE\r\n$11\r\nleaderboard\r\n$");
@@ -248,7 +253,8 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
                             dropped_ref.fetch_add(COMMANDS_PER_CLIENT, Ordering::Relaxed);
                         }
                     } else {
-                        dropped_ref.fetch_add(COMMANDS_PER_CLIENT - executed_in_batch, Ordering::Relaxed);
+                        dropped_ref
+                            .fetch_add(COMMANDS_PER_CLIENT - executed_in_batch, Ordering::Relaxed);
                     }
                 }
 
@@ -309,10 +315,20 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
     println!(" Total Target Operations   : {:>15}", TOTAL_OPERATIONS);
     println!(" Successfully Completed    : {:>15}", total_succeeded);
     println!(" Dropped / Failed Requests : {:>15}", total_dropped);
-    println!(" Wall Clock Elapsed Time   : {:>15.4} s", elapsed.as_secs_f64());
+    println!(
+        " Wall Clock Elapsed Time   : {:>15.4} s",
+        elapsed.as_secs_f64()
+    );
     println!(" Aggregate Throughput      : {:>15.2} ops/sec", ops_per_sec);
-    println!(" Direct I/O AOF Flushed    : {:>12.2} MB ({:.0} bytes)", total_aof_flushed as f64 / (1024.0 * 1024.0), total_aof_flushed);
-    println!(" Pub/Sub Broadcasts Rcvd   : {:>15} messages", total_broadcasts);
+    println!(
+        " Direct I/O AOF Flushed    : {:>12.2} MB ({:.0} bytes)",
+        total_aof_flushed as f64 / (1024.0 * 1024.0),
+        total_aof_flushed
+    );
+    println!(
+        " Pub/Sub Broadcasts Rcvd   : {:>15} messages",
+        total_broadcasts
+    );
     println!("--------------------------------------------------------------------------------");
     println!("                   MATHEMATICAL LATENCY DISTRIBUTION (SLA)                      ");
     println!("--------------------------------------------------------------------------------");
@@ -320,7 +336,10 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
     println!(" Average (Mean) Latency    : {:>12.3} µs", avg_micros);
     println!(" P50  (Median) Latency     : {:>12.3} µs", p50_micros);
     println!(" P90  Percentile           : {:>12.3} µs", p90_micros);
-    println!(" P99  Percentile (SLA)     : {:>12.3} µs  [Target: < 2000.000 µs]", p99_micros);
+    println!(
+        " P99  Percentile (SLA)     : {:>12.3} µs  [Target: < 2000.000 µs]",
+        p99_micros
+    );
     println!(" P99.9 Percentile          : {:>12.3} µs", p999_micros);
     println!(" Max Latency               : {:>12.3} µs", max_micros);
     println!("--------------------------------------------------------------------------------");
@@ -328,7 +347,10 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
     println!("--------------------------------------------------------------------------------");
     println!(" Initial RSS               : {:>12.2} MB", initial_rss_mb);
     println!(" Final RSS                 : {:>12.2} MB", final_rss_mb);
-    println!(" Memory Delta (RSS Net)    : {:>12.2} MB  [Threshold: < 150.00 MB]", rss_delta_mb);
+    println!(
+        " Memory Delta (RSS Net)    : {:>12.2} MB  [Threshold: < 150.00 MB]",
+        rss_delta_mb
+    );
     println!("================================================================================\n");
 
     // CRITICAL MATHEMATICAL PROOF & SLA ASSERTIONS:

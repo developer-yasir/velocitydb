@@ -11,13 +11,80 @@
 //!   supporting password authentication and granular command category boundaries.
 
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
+
+const PBKDF2_ITERS: u32 = 10_000;
+
+#[inline]
+fn ct_eq_slices(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    diff == 0
+}
+
+/// Salted PBKDF2-HMAC-SHA256 credential digest — zero plaintext stored in memory.
+#[derive(Clone, PartialEq)]
+pub struct PasswordHash {
+    salt: [u8; 16],
+    digest: [u8; 32],
+}
+
+impl std::fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PasswordHash([REDACTED])")
+    }
+}
+
+impl PasswordHash {
+    pub fn from_password(password: &[u8]) -> Self {
+        let rng = SystemRandom::new();
+        let mut salt = [0u8; 16];
+        if rng.fill(&mut salt).is_err() {
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes();
+            salt.copy_from_slice(&ns);
+        }
+        let mut digest = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(PBKDF2_ITERS).unwrap(),
+            &salt,
+            password,
+            &mut digest,
+        );
+        Self { salt, digest }
+    }
+
+    #[inline]
+    pub fn verify(&self, password: &[u8]) -> bool {
+        let mut candidate = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(PBKDF2_ITERS).unwrap(),
+            &self.salt,
+            password,
+            &mut candidate,
+        );
+        ct_eq_slices(&candidate, &self.digest)
+    }
+}
 
 /// Permission category bitmasks for O(1) authorization checks.
 pub mod acl {
@@ -36,21 +103,9 @@ pub mod acl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AclUser {
     pub username: String,
-    pub password: Option<String>,
+    password_hash: Option<PasswordHash>,
     pub permissions: u64,
     pub enabled: bool,
-}
-
-#[inline]
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ba = *a.get(i).unwrap_or(&0);
-        let bb = *b.get(i).unwrap_or(&0);
-        diff |= (ba ^ bb) as usize;
-    }
-    diff == 0
 }
 
 impl AclUser {
@@ -58,28 +113,28 @@ impl AclUser {
     pub fn new_nopass(username: &str, permissions: u64) -> Self {
         Self {
             username: username.to_string(),
-            password: None,
+            password_hash: None,
             permissions,
             enabled: true,
         }
     }
 
-    /// Creates a password-protected user with specific permissions.
+    /// Creates a password-protected user hashing the credential immediately with PBKDF2-HMAC-SHA256.
     pub fn new_with_password(username: &str, password: &str, permissions: u64) -> Self {
         Self {
             username: username.to_string(),
-            password: Some(password.to_string()),
+            password_hash: Some(PasswordHash::from_password(password.as_bytes())),
             permissions,
             enabled: true,
         }
     }
 
-    /// Verifies the provided password against this user's credentials in constant time.
+    /// Verifies the provided password against the salted PBKDF2 digest in constant time.
     #[inline]
     pub fn verify_password(&self, pass: &[u8]) -> bool {
-        match &self.password {
+        match &self.password_hash {
             None => true,
-            Some(stored) => constant_time_eq(stored.as_bytes(), pass),
+            Some(stored) => stored.verify(pass),
         }
     }
 }
@@ -196,7 +251,11 @@ impl AclEngine {
     #[cfg(test)]
     pub fn with_test_roles() -> Self {
         let engine = Self::new();
-        engine.set_user("fintech_admin", Some("TestAdmin#2026"), acl::ALL_PERMISSIONS);
+        engine.set_user(
+            "fintech_admin",
+            Some("TestAdmin#2026"),
+            acl::ALL_PERMISSIONS,
+        );
         engine.set_user(
             "fintech_trader",
             Some("TestTrader#99"),
@@ -221,12 +280,12 @@ impl AclEngine {
         if let Some(pass) = password {
             *self.require_pass.write().unwrap() = true;
             if let Some(default_user) = inner.get_mut("default") {
-                default_user.password = Some(pass.to_string());
+                default_user.password_hash = Some(PasswordHash::from_password(pass.as_bytes()));
             }
         } else {
             *self.require_pass.write().unwrap() = false;
             if let Some(default_user) = inner.get_mut("default") {
-                default_user.password = None;
+                default_user.password_hash = None;
             }
         }
     }
@@ -266,7 +325,7 @@ impl AclEngine {
         let mut lines = Vec::new();
         for user in users.values() {
             let status = if user.enabled { "on" } else { "off" };
-            let pass = match &user.password {
+            let pass = match &user.password_hash {
                 Some(_) => "#protected".to_string(),
                 None => "nopass".to_string(),
             };
@@ -277,7 +336,10 @@ impl AclEngine {
             } else {
                 "+@read +@write +@pubsub +@connection"
             };
-            lines.push(format!("user {} {} {} ~* {}", user.username, status, pass, perms));
+            lines.push(format!(
+                "user {} {} {} ~* {}",
+                user.username, status, pass, perms
+            ));
         }
 
         let mut out = Vec::new();
@@ -301,7 +363,7 @@ impl AclEngine {
             username.to_string(),
             AclUser {
                 username: username.to_string(),
-                password: password.map(|s| s.to_string()),
+                password_hash: password.map(|s| PasswordHash::from_password(s.as_bytes())),
                 permissions,
                 enabled: true,
             },
@@ -409,9 +471,9 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> AsyncTlsStream<S> {
 
             let mut cursor = &raw_buf[..n];
             self.conn.read_tls(&mut cursor)?;
-            self.conn.process_new_packets().map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-            })?;
+            self.conn
+                .process_new_packets()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         }
     }
 
@@ -593,12 +655,15 @@ pub fn load_tls_config_from_files(
         for cert in CertificateDer::pem_file_iter(ca)? {
             root_store.add(cert?)?;
         }
+        if root_store.is_empty() {
+            return Err(format!("No CA certificates found in {ca}").into());
+        }
         let verifier = WebPkiClientVerifier::builder(Arc::new(root_store)).build()?;
-        ServerConfig::builder()
+        ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)?
     } else {
-        ServerConfig::builder()
+        ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_no_client_auth()
             .with_single_cert(certs, key)?
     };
@@ -622,7 +687,8 @@ pub fn create_test_tls_config() -> Result<Arc<ServerConfig>, Box<dyn std::error:
 }
 
 /// Creates matching test self-signed Rustls `ServerConfig` and `ClientConfig` pair for testing.
-pub fn create_test_tls_pair() -> Result<(Arc<ServerConfig>, Arc<ClientConfig>), Box<dyn std::error::Error>> {
+pub fn create_test_tls_pair(
+) -> Result<(Arc<ServerConfig>, Arc<ClientConfig>), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
@@ -695,11 +761,15 @@ mod tests {
         let bad = engine.authenticate("fintech_admin", b"wrong_pass");
         assert!(bad.is_none());
 
-        let trader = engine.authenticate("fintech_trader", b"TestTrader#99").unwrap();
+        let trader = engine
+            .authenticate("fintech_trader", b"TestTrader#99")
+            .unwrap();
         assert!(trader.check(acl::CAT_WRITE).is_ok());
         assert!(trader.check(acl::CAT_ADMIN).is_err());
 
-        let auditor = engine.authenticate("fintech_auditor", b"TestAuditor#2026").unwrap();
+        let auditor = engine
+            .authenticate("fintech_auditor", b"TestAuditor#2026")
+            .unwrap();
         assert!(auditor.check(acl::CAT_READ).is_ok());
         assert!(auditor.check(acl::CAT_WRITE).is_err());
     }

@@ -60,8 +60,8 @@ export const CoreUtilizationGrid = memo(function CoreUtilizationGrid({
 
         <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0e131d] border border-white/[0.08] text-xs font-mono">
           <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          <span className="text-zinc-300">Lock Contention:</span>
-          <strong className="text-emerald-400">0 Cross-Thread Mutexes</strong>
+          <span className="text-zinc-300">Concurrency:</span>
+          <strong className="text-emerald-400">256-Shard Striped RwLock</strong>
         </div>
       </div>
 
@@ -71,7 +71,7 @@ export const CoreUtilizationGrid = memo(function CoreUtilizationGrid({
           const isSelected = selectedCoreId === core.coreId;
 
           // Color theme based on CPU utilization load
-          const rawCpu = typeof core.cpuLoad === "number" && !isNaN(core.cpuLoad) ? core.cpuLoad : 50;
+          const rawCpu = typeof core.cpuLoad === "number" && !isNaN(core.cpuLoad) ? core.cpuLoad : 0;
           const cpuLoad = Math.min(100, Math.max(0, rawCpu));
           const isHeavy = cpuLoad >= 80;
           const isOptimal = cpuLoad >= 50 && cpuLoad < 80;
@@ -165,7 +165,7 @@ export const CoreUtilizationGrid = memo(function CoreUtilizationGrid({
               {/* Micro stats */}
               <div className="flex items-center justify-between text-[9px] text-zinc-400 mt-2 truncate">
                 <span>{(((core.opsSec ?? 0) / 1000)).toFixed(0)}k RPS</span>
-                <span className="text-zinc-400">{core.sqeDepth ?? 32} SQE</span>
+                <span className="text-zinc-400">{core.sqeDepth ?? 0} SQE</span>
               </div>
             </button>
           );
@@ -181,32 +181,32 @@ export const CoreUtilizationGrid = memo(function CoreUtilizationGrid({
           <div>
             <div className="flex items-center gap-2">
               <span className="font-bold text-white text-sm">
-                SELECTED INSPECTOR: CPU SHARD {selectedCore.coreId}
+                SELECTED INSPECTOR: WORKER {selectedCore.coreId}
               </span>
               {selectedCore.isLeader && (
                 <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 font-bold">
-                  CORE 0: GOSSIP BUS (PORT 16379)
+                  WORKER 0: COORDINATOR
                 </span>
               )}
             </div>
             <span className="text-[11px] text-zinc-400">
-              Owns independent lock-free <code className="text-cyan-300">LocalCache</code> with zero atomic CAS overhead.
+              Dispatches commands into the shared 256-shard <code className="text-cyan-300">SharedCache</code> store.
             </span>
           </div>
         </div>
 
         <div className="flex items-center gap-6 self-stretch md:self-auto justify-between md:justify-end border-t md:border-t-0 border-white/[0.06] pt-3 md:pt-0">
           <div>
-            <span className="text-[10px] text-zinc-400 block uppercase">Dedicated Keys</span>
+            <span className="text-[10px] text-zinc-400 block uppercase">Estimated Keys Share</span>
             <span className="text-white font-bold">{(selectedCore.keysCount ?? 0).toLocaleString()}</span>
           </div>
           <div>
-            <span className="text-[10px] text-zinc-400 block uppercase">io_uring SQE Depth</span>
-            <span className="text-cyan-400 font-bold">{selectedCore.sqeDepth ?? 32} / 1024</span>
+            <span className="text-[10px] text-zinc-400 block uppercase">Active Worker Ops</span>
+            <span className="text-cyan-400 font-bold">{(selectedCore.opsSec ?? 0).toLocaleString()} /s</span>
           </div>
           <div>
-            <span className="text-[10px] text-zinc-400 block uppercase">Core Affinity</span>
-            <span className="text-emerald-400 font-bold">glommio::CpuSet</span>
+            <span className="text-[10px] text-zinc-400 block uppercase">I/O Model</span>
+            <span className="text-emerald-400 font-bold">Tokio / epoll</span>
           </div>
         </div>
       </div>

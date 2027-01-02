@@ -102,7 +102,10 @@ fn test_ruthless_stress_10000_clients_p99_sla() {
     let num_shards = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8);
-    println!("[Hardware] Initializing {} Thread-per-Core Database Shards", num_shards);
+    println!(
+        "[Hardware] Initializing {} Thread-per-Core Database Shards",
+        num_shards
+    );
 
     let successful_ops = Arc::new(AtomicUsize::new(0));
     let dropped_ops = Arc::new(AtomicUsize::new(0));
@@ -164,9 +167,12 @@ fn test_ruthless_stress_10000_clients_p99_sla() {
                     for res in pipeline.by_ref() {
                         match res {
                             Ok(frame) => {
-                                if let Err(e) =
-                                    network::execute_command_batched(frame, &cache, &mut batch_writer)
-                                        .await
+                                if let Err(e) = network::execute_command_batched(
+                                    frame,
+                                    &cache,
+                                    &mut batch_writer,
+                                )
+                                .await
                                 {
                                     eprintln!("Execution error: {e}");
                                     dropped_ref.fetch_add(1, Ordering::Relaxed);
@@ -247,7 +253,10 @@ fn test_ruthless_stress_10000_clients_p99_sla() {
     println!(" Total Target Operations   : {:>15}", TOTAL_OPERATIONS);
     println!(" Successfully Completed    : {:>15}", total_succeeded);
     println!(" Dropped / Failed Requests : {:>15}", total_dropped);
-    println!(" Wall Clock Elapsed Time   : {:>15.4} s", elapsed.as_secs_f64());
+    println!(
+        " Wall Clock Elapsed Time   : {:>15.4} s",
+        elapsed.as_secs_f64()
+    );
     println!(" Aggregate Throughput      : {:>15.2} ops/sec", ops_per_sec);
     println!("--------------------------------------------------------------------------------");
     println!("                          LATENCY PERCENTILES (SLA)                             ");
@@ -256,7 +265,10 @@ fn test_ruthless_stress_10000_clients_p99_sla() {
     println!(" Average (Mean) Latency    : {:>12.3} µs", avg_micros);
     println!(" P50  (Median) Latency     : {:>12.3} µs", p50_micros);
     println!(" P90  Percentile           : {:>12.3} µs", p90_micros);
-    println!(" P99  Percentile (SLA)     : {:>12.3} µs  [Target: < 1000.000 µs]", p99_micros);
+    println!(
+        " P99  Percentile (SLA)     : {:>12.3} µs  [Target: < 1000.000 µs]",
+        p99_micros
+    );
     println!(" P99.9 Percentile          : {:>12.3} µs", p999_micros);
     println!(" Max Latency               : {:>12.3} µs", max_micros);
     println!("--------------------------------------------------------------------------------");
@@ -264,7 +276,10 @@ fn test_ruthless_stress_10000_clients_p99_sla() {
     println!("--------------------------------------------------------------------------------");
     println!(" Initial RSS               : {:>12.2} MB", initial_rss_mb);
     println!(" Final RSS                 : {:>12.2} MB", final_rss_mb);
-    println!(" Memory Delta (RSS Net)    : {:>12.2} MB  [Threshold: < 150.00 MB]", rss_delta_mb);
+    println!(
+        " Memory Delta (RSS Net)    : {:>12.2} MB  [Threshold: < 150.00 MB]",
+        rss_delta_mb
+    );
     println!("================================================================================\n");
 
     // CRITICAL SLA ASSERTIONS:

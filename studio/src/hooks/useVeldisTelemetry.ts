@@ -117,6 +117,9 @@ export function useVeldisTelemetry(
           const p50 = typeof raw.p50_latency_micros === "number" && !isNaN(raw.p50_latency_micros)
             ? raw.p50_latency_micros
             : 0;
+          const p95 = typeof raw.p95_latency_micros === "number" && !isNaN(raw.p95_latency_micros)
+            ? raw.p95_latency_micros
+            : 0;
           const p99 = typeof raw.p99_latency_micros === "number" && !isNaN(raw.p99_latency_micros)
             ? raw.p99_latency_micros
             : 0;
@@ -145,16 +148,17 @@ export function useVeldisTelemetry(
             timestamp_ms: typeof raw.timestamp_ms === "number" ? raw.timestamp_ms : Date.now(),
             rps: typeof raw.rps === "number" && !isNaN(raw.rps) ? raw.rps : 0,
             p50_latency_micros: p50,
+            p95_latency_micros: p95,
             p99_latency_micros: p99,
-            cluster_state: raw.cluster_state || "ok",
-            cluster_slots_assigned: typeof raw.cluster_slots_assigned === "number" ? raw.cluster_slots_assigned : 16384,
-            memory_bytes: typeof raw.memory_bytes === "number" ? raw.memory_bytes : 2097152,
+            cluster_state: raw.cluster_state || "unavailable",
+            cluster_slots_assigned: typeof raw.cluster_slots_assigned === "number" ? raw.cluster_slots_assigned : 0,
+            memory_bytes: typeof raw.memory_bytes === "number" ? raw.memory_bytes : 0,
             used_memory_bytes: typeof (raw.used_memory_bytes ?? raw.memory_bytes) === "number"
               ? (raw.used_memory_bytes ?? raw.memory_bytes)
-              : 2097152,
-            max_memory_bytes: typeof raw.max_memory_bytes === "number" ? raw.max_memory_bytes : 2097152,
-            eviction_count: typeof raw.eviction_count === "number" ? raw.eviction_count : 43740,
-            active_connections: typeof raw.active_connections === "number" ? raw.active_connections : 10482,
+              : 0,
+            max_memory_bytes: typeof raw.max_memory_bytes === "number" ? raw.max_memory_bytes : 0,
+            eviction_count: typeof raw.eviction_count === "number" ? raw.eviction_count : 0,
+            active_connections: typeof raw.active_connections === "number" ? raw.active_connections : 0,
             total_keys: totalKeys,
             cpu_cores: sanitizedCores,
           };

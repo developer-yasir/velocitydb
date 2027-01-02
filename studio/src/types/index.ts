@@ -92,6 +92,7 @@ export interface TelemetryPayload {
   timestamp_ms: number;
   rps: number;
   p50_latency_micros: number;
+  p95_latency_micros?: number;
   p99_latency_micros: number;
   cluster_state: string;
   cluster_slots_assigned: number;

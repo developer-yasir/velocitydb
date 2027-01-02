@@ -24,8 +24,10 @@ COPY --from=builder /usr/src/veldis/target/release/veldis /usr/local/bin/veldis
 WORKDIR /opt/veldis/data
 VOLUME ["/opt/veldis/data"]
 
-ENV VELDIS_BIND_ADDR="0.0.0.0:6379" \
-    STUDIO_BIND_ADDR="0.0.0.0:8080" \
+# Safe-by-default loopback binding; override VELDIS_BIND_ADDR=0.0.0.0:6379
+# together with VELDIS_REQUIRE_PASS and STUDIO_AUTH_TOKEN when exposing containers.
+ENV VELDIS_BIND_ADDR="127.0.0.1:6379" \
+    STUDIO_BIND_ADDR="127.0.0.1:8080" \
     VELDIS_DATA_DIR="/opt/veldis/data" \
     VELDIS_APPENDONLY="yes" \
     VELDIS_AOF_FSYNC="everysec" \

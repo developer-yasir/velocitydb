@@ -18,20 +18,20 @@ use crate::db::LocalCache;
 use crate::parser::{self, RespFrame};
 use crate::pubsub::{self, LocalSender, PubSubHub, PubSubMessage};
 use crate::replication::{self, PsyncResult, ReplicationHub};
-use crate::security::{acl, AclEngine, ConnectionAcl};
-#[cfg(target_os = "linux")]
-use crate::security::AsyncTlsStream;
 #[cfg(test)]
 use crate::security::create_test_tls_config;
+#[cfg(target_os = "linux")]
+use crate::security::AsyncTlsStream;
 #[cfg(any(target_os = "linux", test))]
 use crate::security::StreamWrapper;
+use crate::security::{acl, AclEngine, ConnectionAcl};
 use futures_lite::io::AsyncWriteExt;
 #[cfg(target_os = "linux")]
 use rustls::ServerConfig;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Global real-time throughput counter shared between io_uring data plane and management HTTP plane.
@@ -40,11 +40,15 @@ pub static GLOBAL_TOTAL_OPS: AtomicU64 = AtomicU64::new(0);
 /// Global active TCP client connection counter.
 pub static GLOBAL_ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
+/// Global TCP bytes received and transmitted for real telemetry.
+pub static GLOBAL_NET_RX_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static GLOBAL_NET_TX_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Default Redis port for Veldis.
 pub const DEFAULT_PORT: u16 = 6379;
 
-/// Default binding address.
-pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:6379";
+/// Default binding address (safe loopback default; require explicit opt-in for 0.0.0.0).
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:6379";
 
 /// Stack buffer size for incoming TCP socket reads (16 KiB).
 pub const STACK_BUFFER_SIZE: usize = 16384;
@@ -60,8 +64,10 @@ pub const RESP_ERR_UNKNOWN: &[u8] = b"-ERR unknown command\r\n";
 pub const RESP_ERR_WRONG_ARGS_SET: &[u8] = b"-ERR wrong number of arguments for 'set' command\r\n";
 pub const RESP_ERR_WRONG_ARGS_GET: &[u8] = b"-ERR wrong number of arguments for 'get' command\r\n";
 pub const RESP_ERR_WRONG_ARGS_DEL: &[u8] = b"-ERR wrong number of arguments for 'del' command\r\n";
-pub const RESP_ERR_WRONG_ARGS_SUBSCRIBE: &[u8] = b"-ERR wrong number of arguments for 'subscribe' command\r\n";
-pub const RESP_ERR_WRONG_ARGS_PUBLISH: &[u8] = b"-ERR wrong number of arguments for 'publish' command\r\n";
+pub const RESP_ERR_WRONG_ARGS_SUBSCRIBE: &[u8] =
+    b"-ERR wrong number of arguments for 'subscribe' command\r\n";
+pub const RESP_ERR_WRONG_ARGS_PUBLISH: &[u8] =
+    b"-ERR wrong number of arguments for 'publish' command\r\n";
 
 /// Writes an ASCII unsigned integer into a byte buffer without heap allocations.
 #[inline]
@@ -232,7 +238,11 @@ impl<'a, W: AsyncWriteExt + Unpin> BatchWriter<'a, W> {
 
     /// Serializes and writes a RESP subscription notification:
     /// `*3\r\n$9\r\nsubscribe\r\n$<ch_len>\r\n<channel>\r\n:<count>\r\n`
-    pub async fn write_pubsub_subscribe(&mut self, channel: &[u8], count: usize) -> std::io::Result<()> {
+    pub async fn write_pubsub_subscribe(
+        &mut self,
+        channel: &[u8],
+        count: usize,
+    ) -> std::io::Result<()> {
         self.write_slice(b"*3\r\n$9\r\nsubscribe\r\n").await?;
         self.write_bulk_string(channel).await?;
         self.write_integer(count as i64).await
@@ -240,7 +250,11 @@ impl<'a, W: AsyncWriteExt + Unpin> BatchWriter<'a, W> {
 
     /// Serializes and writes a RESP unsubscription notification:
     /// `*3\r\n$11\r\nunsubscribe\r\n$<ch_len>\r\n<channel>\r\n:<remaining_count>\r\n`
-    pub async fn write_pubsub_unsubscribe(&mut self, channel: Option<&[u8]>, count: usize) -> std::io::Result<()> {
+    pub async fn write_pubsub_unsubscribe(
+        &mut self,
+        channel: Option<&[u8]>,
+        count: usize,
+    ) -> std::io::Result<()> {
         self.write_slice(b"*3\r\n$11\r\nunsubscribe\r\n").await?;
         if let Some(ch) = channel {
             self.write_bulk_string(ch).await?;
@@ -252,7 +266,11 @@ impl<'a, W: AsyncWriteExt + Unpin> BatchWriter<'a, W> {
 
     /// Serializes and writes a RESP pub/sub push message:
     /// `*3\r\n$7\r\nmessage\r\n$<ch_len>\r\n<channel>\r\n$<msg_len>\r\n<payload>\r\n`
-    pub async fn write_pubsub_message(&mut self, channel: &[u8], payload: &[u8]) -> std::io::Result<()> {
+    pub async fn write_pubsub_message(
+        &mut self,
+        channel: &[u8],
+        payload: &[u8],
+    ) -> std::io::Result<()> {
         self.write_slice(b"*3\r\n$7\r\nmessage\r\n").await?;
         self.write_bulk_string(channel).await?;
         self.write_bulk_string(payload).await
@@ -290,6 +308,7 @@ pub struct TransactionState {
     pub expected_slot: Option<u16>,
     pub queue: Vec<Vec<u8>>,
     pub asking: bool,
+    pub watched: Vec<(Vec<u8>, u64)>,
 }
 
 impl TransactionState {
@@ -304,6 +323,10 @@ impl TransactionState {
         self.expected_slot = None;
         self.queue.clear();
         self.asking = false;
+    }
+
+    pub fn clear_watched(&mut self) {
+        self.watched.clear();
     }
 }
 
@@ -324,14 +347,54 @@ pub fn extract_keys_from_frame(frame: &RespFrame<'_>) -> Vec<Vec<u8>> {
         || cmd.eq_ignore_ascii_case(b"MULTI")
         || cmd.eq_ignore_ascii_case(b"EXEC")
         || cmd.eq_ignore_ascii_case(b"DISCARD")
+        || cmd.eq_ignore_ascii_case(b"UNWATCH")
         || cmd.eq_ignore_ascii_case(b"CLUSTER")
         || cmd.eq_ignore_ascii_case(b"ASKING")
+        || cmd.eq_ignore_ascii_case(b"REPLICAOF")
+        || cmd.eq_ignore_ascii_case(b"SLAVEOF")
+        || cmd.eq_ignore_ascii_case(b"SAVE")
+        || cmd.eq_ignore_ascii_case(b"BGSAVE")
+        || cmd.eq_ignore_ascii_case(b"BGREWRITEAOF")
+        || cmd.eq_ignore_ascii_case(b"DBSIZE")
+        || cmd.eq_ignore_ascii_case(b"FLUSHDB")
+        || cmd.eq_ignore_ascii_case(b"FLUSHALL")
+        || cmd.eq_ignore_ascii_case(b"KEYS")
+        || cmd.eq_ignore_ascii_case(b"SCAN")
+        || cmd.eq_ignore_ascii_case(b"SELECT")
+        || cmd.eq_ignore_ascii_case(b"CLIENT")
+        || cmd.eq_ignore_ascii_case(b"CONFIG")
+        || cmd.eq_ignore_ascii_case(b"ECHO")
     {
         return Vec::new();
     }
 
-    if cmd.eq_ignore_ascii_case(b"DEL") {
+    if cmd.eq_ignore_ascii_case(b"DEL")
+        || cmd.eq_ignore_ascii_case(b"UNLINK")
+        || cmd.eq_ignore_ascii_case(b"EXISTS")
+        || cmd.eq_ignore_ascii_case(b"MGET")
+        || cmd.eq_ignore_ascii_case(b"WATCH")
+    {
         return args.map(|k| k.to_vec()).collect();
+    }
+
+    if cmd.eq_ignore_ascii_case(b"MSET") || cmd.eq_ignore_ascii_case(b"MSETNX") {
+        let mut keys = Vec::new();
+        while let Some(k) = args.next() {
+            keys.push(k.to_vec());
+            let _ = args.next();
+        }
+        return keys;
+    }
+
+    if cmd.eq_ignore_ascii_case(b"RENAME") || cmd.eq_ignore_ascii_case(b"RENAMENX") {
+        let mut keys = Vec::with_capacity(2);
+        if let Some(k1) = args.next() {
+            keys.push(k1.to_vec());
+        }
+        if let Some(k2) = args.next() {
+            keys.push(k2.to_vec());
+        }
+        return keys;
     }
 
     if cmd.eq_ignore_ascii_case(b"XREAD") {
@@ -432,7 +495,9 @@ pub async fn execute_command_with_repl<W: AsyncWriteExt + Unpin>(
                     return Ok(());
                 }
                 crate::cluster::RedirectDecision::ClusterDown => {
-                    batch_writer.write_slice(b"-CLUSTERDOWN Hash slot not served\r\n").await?;
+                    batch_writer
+                        .write_slice(b"-CLUSTERDOWN Hash slot not served\r\n")
+                        .await?;
                     return Ok(());
                 }
             }
@@ -442,7 +507,9 @@ pub async fn execute_command_with_repl<W: AsyncWriteExt + Unpin>(
     // 1. Transaction control commands
     if cmd.eq_ignore_ascii_case(b"MULTI") {
         if txn_state.in_multi {
-            batch_writer.write_slice(b"-ERR MULTI calls can not be nested\r\n").await?;
+            batch_writer
+                .write_slice(b"-ERR MULTI calls can not be nested\r\n")
+                .await?;
         } else {
             txn_state.reset();
             txn_state.in_multi = true;
@@ -456,22 +523,32 @@ pub async fn execute_command_with_repl<W: AsyncWriteExt + Unpin>(
             txn_state.reset();
             batch_writer.write_slice(RESP_OK).await?;
         } else {
-            batch_writer.write_slice(b"-ERR DISCARD without MULTI\r\n").await?;
+            batch_writer
+                .write_slice(b"-ERR DISCARD without MULTI\r\n")
+                .await?;
         }
         return Ok(());
     }
 
     if cmd.eq_ignore_ascii_case(b"EXEC") {
         if !txn_state.in_multi {
-            batch_writer.write_slice(b"-ERR EXEC without MULTI\r\n").await?;
+            batch_writer
+                .write_slice(b"-ERR EXEC without MULTI\r\n")
+                .await?;
             return Ok(());
         }
 
         if txn_state.aborted {
             if txn_state.cross_slot_error {
-                batch_writer.write_slice(b"-EXECABORT Transaction discarded because of cross-slot keys\r\n").await?;
+                batch_writer
+                    .write_slice(b"-EXECABORT Transaction discarded because of cross-slot keys\r\n")
+                    .await?;
             } else {
-                batch_writer.write_slice(b"-EXECABORT Transaction discarded because of previous errors.\r\n").await?;
+                batch_writer
+                    .write_slice(
+                        b"-EXECABORT Transaction discarded because of previous errors.\r\n",
+                    )
+                    .await?;
             }
             txn_state.reset();
             return Ok(());
@@ -481,7 +558,9 @@ pub async fn execute_command_with_repl<W: AsyncWriteExt + Unpin>(
         txn_state.reset();
 
         batch_writer.write_slice(b"*").await?;
-        batch_writer.write_slice(queued.len().to_string().as_bytes()).await?;
+        batch_writer
+            .write_slice(queued.len().to_string().as_bytes())
+            .await?;
         batch_writer.write_slice(b"\r\n").await?;
 
         for cmd_bytes in &queued {
@@ -528,7 +607,9 @@ pub async fn execute_command_with_repl<W: AsyncWriteExt + Unpin>(
         if cross_slot {
             txn_state.aborted = true;
             txn_state.cross_slot_error = true;
-            batch_writer.write_slice(b"-CROSSSLOT Keys in MULTI block hash to different cores\r\n").await?;
+            batch_writer
+                .write_slice(b"-CROSSSLOT Keys in MULTI block hash to different cores\r\n")
+                .await?;
             return Ok(());
         }
 
@@ -658,7 +739,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             if sub_cmd.eq_ignore_ascii_case(b"GET") {
                 batch_writer.write_slice(b"*0\r\n").await?;
                 return Ok(());
-            } else if sub_cmd.eq_ignore_ascii_case(b"SET") || sub_cmd.eq_ignore_ascii_case(b"RESETSTAT") {
+            } else if sub_cmd.eq_ignore_ascii_case(b"SET")
+                || sub_cmd.eq_ignore_ascii_case(b"RESETSTAT")
+            {
                 batch_writer.write_slice(RESP_OK).await?;
                 return Ok(());
             }
@@ -742,9 +825,8 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         };
 
         let mut stack_resp = [0u8; 4096];
-        let stack_len = cache.with_value(key, |val| {
-            format_bulk_string_to_slice(val, &mut stack_resp)
-        });
+        let stack_len =
+            cache.with_value(key, |val| format_bulk_string_to_slice(val, &mut stack_resp));
 
         match stack_resp_result(stack_len) {
             StackResp::Formatted(len) => {
@@ -776,7 +858,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             aof.append_raw(record.clone());
             repl_hub.record_and_broadcast(record);
         }
-        batch_writer.write_integer(if deleted { 1 } else { 0 }).await?;
+        batch_writer
+            .write_integer(if deleted { 1 } else { 0 })
+            .await?;
     } else if cmd.eq_ignore_ascii_case(b"SUBSCRIBE") {
         let mut has_channels = false;
         for ch in args {
@@ -785,14 +869,18 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             batch_writer.write_pubsub_subscribe(ch, count).await?;
         }
         if !has_channels {
-            batch_writer.write_slice(RESP_ERR_WRONG_ARGS_SUBSCRIBE).await?;
+            batch_writer
+                .write_slice(RESP_ERR_WRONG_ARGS_SUBSCRIBE)
+                .await?;
         }
     } else if cmd.eq_ignore_ascii_case(b"UNSUBSCRIBE") {
         let mut has_channels = false;
         for ch in args {
             has_channels = true;
             let remaining = pubsub_hub.unsubscribe(ch, client_id);
-            batch_writer.write_pubsub_unsubscribe(Some(ch), remaining).await?;
+            batch_writer
+                .write_pubsub_unsubscribe(Some(ch), remaining)
+                .await?;
         }
         if !has_channels {
             let unsubs = pubsub_hub.unsubscribe_all(client_id);
@@ -800,7 +888,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
                 batch_writer.write_pubsub_unsubscribe(None, 0).await?;
             } else {
                 for (ch, rem) in unsubs {
-                    batch_writer.write_pubsub_unsubscribe(Some(&ch), rem).await?;
+                    batch_writer
+                        .write_pubsub_unsubscribe(Some(&ch), rem)
+                        .await?;
                 }
             }
         }
@@ -808,14 +898,18 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let channel = match args.next() {
             Some(ch) => ch,
             None => {
-                batch_writer.write_slice(RESP_ERR_WRONG_ARGS_PUBLISH).await?;
+                batch_writer
+                    .write_slice(RESP_ERR_WRONG_ARGS_PUBLISH)
+                    .await?;
                 return Ok(());
             }
         };
         let message = match args.next() {
             Some(msg) => msg,
             None => {
-                batch_writer.write_slice(RESP_ERR_WRONG_ARGS_PUBLISH).await?;
+                batch_writer
+                    .write_slice(RESP_ERR_WRONG_ARGS_PUBLISH)
+                    .await?;
                 return Ok(());
             }
         };
@@ -825,21 +919,27 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'hset' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'hset' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let field = match args.next() {
             Some(f) => f,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'hset' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'hset' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let val = match args.next() {
             Some(v) => v,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'hset' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'hset' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -847,19 +947,25 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let record = AofSerializer::format_hset(key, field, val);
         aof.append_raw(record.clone());
         repl_hub.record_and_broadcast(record);
-        batch_writer.write_integer(if is_new { 1 } else { 0 }).await?;
+        batch_writer
+            .write_integer(if is_new { 1 } else { 0 })
+            .await?;
     } else if cmd.eq_ignore_ascii_case(b"HGET") {
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'hget' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'hget' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let field = match args.next() {
             Some(f) => f,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'hget' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'hget' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -872,14 +978,18 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'hdel' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'hdel' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let field = match args.next() {
             Some(f) => f,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'hdel' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'hdel' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -894,14 +1004,18 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'lpush' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'lpush' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let val = match args.next() {
             Some(v) => v,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'lpush' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'lpush' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -914,14 +1028,18 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'rpush' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'rpush' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let val = match args.next() {
             Some(v) => v,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'rpush' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'rpush' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -934,7 +1052,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'lpop' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'lpop' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -950,7 +1070,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'rpop' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'rpop' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -966,28 +1088,39 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'zadd' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'zadd' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let score_bytes = match args.next() {
             Some(s) => s,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'zadd' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'zadd' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
-        let score: f64 = match std::str::from_utf8(score_bytes).ok().and_then(|s| s.parse().ok()) {
+        let score: f64 = match std::str::from_utf8(score_bytes)
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
             Some(sc) => sc,
             None => {
-                batch_writer.write_slice(b"-ERR value is not a valid float\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR value is not a valid float\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let member = match args.next() {
             Some(m) => m,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'zadd' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'zadd' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -995,19 +1128,25 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let record = AofSerializer::format_zadd(key, score, member);
         aof.append_raw(record.clone());
         repl_hub.record_and_broadcast(record);
-        batch_writer.write_integer(if is_new { 1 } else { 0 }).await?;
+        batch_writer
+            .write_integer(if is_new { 1 } else { 0 })
+            .await?;
     } else if cmd.eq_ignore_ascii_case(b"ZSCORE") {
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'zscore' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'zscore' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let member = match args.next() {
             Some(m) => m,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'zscore' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'zscore' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1021,14 +1160,18 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'zrem' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'zrem' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let member = match args.next() {
             Some(m) => m,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'zrem' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'zrem' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1047,7 +1190,10 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let req_offset_str = args.next().unwrap_or(b"-1");
         let req_offset = parser::parse_i64(req_offset_str).unwrap_or(-1);
         match repl_hub.handle_psync(client_id, req_replid, req_offset, cache) {
-            PsyncResult::Continue { replid, backlog_bytes } => {
+            PsyncResult::Continue {
+                replid,
+                backlog_bytes,
+            } => {
                 let mut header = Vec::with_capacity(64);
                 header.extend_from_slice(b"+CONTINUE ");
                 header.extend_from_slice(replid.as_bytes());
@@ -1057,7 +1203,11 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
                     batch_writer.write_slice(&backlog_bytes).await?;
                 }
             }
-            PsyncResult::FullResync { replid, offset, snapshot_payload } => {
+            PsyncResult::FullResync {
+                replid,
+                offset,
+                snapshot_payload,
+            } => {
                 let mut header = Vec::with_capacity(64);
                 header.extend_from_slice(b"+FULLRESYNC ");
                 header.extend_from_slice(replid.as_bytes());
@@ -1072,7 +1222,12 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         if !repl_hub.is_replica(client_id) {
             repl_hub.register_replica(client_id, repl_tx.clone());
         }
-        if let PsyncResult::FullResync { replid, offset, snapshot_payload } = repl_hub.handle_sync(client_id, cache) {
+        if let PsyncResult::FullResync {
+            replid,
+            offset,
+            snapshot_payload,
+        } = repl_hub.handle_sync(client_id, cache)
+        {
             let mut header = Vec::with_capacity(64);
             header.extend_from_slice(b"+FULLRESYNC ");
             header.extend_from_slice(replid.as_bytes());
@@ -1131,7 +1286,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let first = match args.next() {
             Some(a) => a,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'auth' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'auth' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1145,12 +1302,16 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             *conn_acl = new_acl;
             batch_writer.write_slice(RESP_OK).await?;
         } else {
-            batch_writer.write_slice(b"-WRONGPASS invalid username-password pair or user is disabled.\r\n").await?;
+            batch_writer
+                .write_slice(b"-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+                .await?;
         }
     } else if cmd.eq_ignore_ascii_case(b"ACL") {
         let sub = args.next().unwrap_or(b"");
         if sub.eq_ignore_ascii_case(b"WHOAMI") {
-            batch_writer.write_bulk_string(conn_acl.username.as_bytes()).await?;
+            batch_writer
+                .write_bulk_string(conn_acl.username.as_bytes())
+                .await?;
         } else if sub.eq_ignore_ascii_case(b"LIST") {
             let list_bytes = acl_engine.format_acl_list();
             batch_writer.write_slice(&list_bytes).await?;
@@ -1172,7 +1333,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             let username = match args.next() {
                 Some(u) => std::str::from_utf8(u).unwrap_or(""),
                 None => {
-                    batch_writer.write_slice(b"-ERR wrong number of arguments for 'acl setuser'\r\n").await?;
+                    batch_writer
+                        .write_slice(b"-ERR wrong number of arguments for 'acl setuser'\r\n")
+                        .await?;
                     return Ok(());
                 }
             };
@@ -1195,7 +1358,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             let username = match args.next() {
                 Some(u) => std::str::from_utf8(u).unwrap_or(""),
                 None => {
-                    batch_writer.write_slice(b"-ERR wrong number of arguments for 'acl deluser'\r\n").await?;
+                    batch_writer
+                        .write_slice(b"-ERR wrong number of arguments for 'acl deluser'\r\n")
+                        .await?;
                     return Ok(());
                 }
             };
@@ -1208,35 +1373,45 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'setbit' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'setbit' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let off_b = match args.next() {
             Some(o) => o,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'setbit' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'setbit' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let val_b = match args.next() {
             Some(v) => v,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'setbit' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'setbit' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let offset = match parser::parse_i64(off_b) {
             Ok(o) if o >= 0 => o as usize,
             _ => {
-                batch_writer.write_slice(b"-ERR bit offset is not an integer or out of range\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR bit offset is not an integer or out of range\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let val = match parser::parse_i64(val_b) {
             Ok(v) if v == 0 || v == 1 => v as u8,
             _ => {
-                batch_writer.write_slice(b"-ERR bit is not an integer or out of range\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR bit is not an integer or out of range\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1257,21 +1432,27 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'getbit' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'getbit' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let off_b = match args.next() {
             Some(o) => o,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'getbit' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'getbit' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let offset = match parser::parse_i64(off_b) {
             Ok(o) if o >= 0 => o as usize,
             _ => {
-                batch_writer.write_slice(b"-ERR bit offset is not an integer or out of range\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR bit offset is not an integer or out of range\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1281,26 +1462,38 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'bitcount' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'bitcount' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
-        let start = args.next().and_then(|b| parser::parse_i64(b).ok()).map(|v| v as isize);
-        let end = args.next().and_then(|b| parser::parse_i64(b).ok()).map(|v| v as isize);
+        let start = args
+            .next()
+            .and_then(|b| parser::parse_i64(b).ok())
+            .map(|v| v as isize);
+        let end = args
+            .next()
+            .and_then(|b| parser::parse_i64(b).ok())
+            .map(|v| v as isize);
         let count = cache.bitcount(key, start, end);
         batch_writer.write_integer(count as i64).await?;
     } else if cmd.eq_ignore_ascii_case(b"XADD") {
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let id_or_field = match args.next() {
             Some(i) => i,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1315,7 +1508,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             let v1 = match args.next() {
                 Some(v) => v,
                 None => {
-                    batch_writer.write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n").await?;
+                    batch_writer
+                        .write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n")
+                        .await?;
                     return Ok(());
                 }
             };
@@ -1324,14 +1519,18 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
                 let v = match args.next() {
                     Some(val) => val,
                     None => {
-                        batch_writer.write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n").await?;
+                        batch_writer
+                            .write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n")
+                            .await?;
                         return Ok(());
                     }
                 };
                 fields.push((f.to_vec(), v.to_vec()));
             }
         } else {
-            batch_writer.write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n").await?;
+            batch_writer
+                .write_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n")
+                .await?;
             return Ok(());
         }
 
@@ -1341,7 +1540,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
                 let record = AofSerializer::format_xadd(key, &final_id_str, &fields);
                 aof.append_raw(record.clone());
                 repl_hub.record_and_broadcast(record);
-                batch_writer.write_bulk_string(final_id_str.as_bytes()).await?;
+                batch_writer
+                    .write_bulk_string(final_id_str.as_bytes())
+                    .await?;
             }
             Err(e) => {
                 batch_writer.write_slice(b"-").await?;
@@ -1371,7 +1572,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         }
 
         if raw_stream_args.is_empty() || raw_stream_args.len() % 2 != 0 {
-            batch_writer.write_slice(b"-ERR wrong number of arguments for 'xread' command\r\n").await?;
+            batch_writer
+                .write_slice(b"-ERR wrong number of arguments for 'xread' command\r\n")
+                .await?;
             return Ok(());
         }
 
@@ -1380,7 +1583,8 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         for i in 0..half {
             let key = raw_stream_args[i];
             let id_raw = raw_stream_args[half + i];
-            let start_id = crate::db::StreamId::parse(id_raw).unwrap_or(crate::db::StreamId::new(0, 0));
+            let start_id =
+                crate::db::StreamId::parse(id_raw).unwrap_or(crate::db::StreamId::new(0, 0));
             streams.push((key, start_id));
         }
 
@@ -1389,7 +1593,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
             batch_writer.write_slice(RESP_NULL).await?;
         } else {
             batch_writer.write_slice(b"*").await?;
-            batch_writer.write_slice(results.len().to_string().as_bytes()).await?;
+            batch_writer
+                .write_slice(results.len().to_string().as_bytes())
+                .await?;
             batch_writer.write_slice(b"\r\n").await?;
 
             for (stream_key, entries) in results {
@@ -1397,7 +1603,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
                 batch_writer.write_bulk_string(&stream_key).await?;
 
                 batch_writer.write_slice(b"*").await?;
-                batch_writer.write_slice(entries.len().to_string().as_bytes()).await?;
+                batch_writer
+                    .write_slice(entries.len().to_string().as_bytes())
+                    .await?;
                 batch_writer.write_slice(b"\r\n").await?;
 
                 for entry in entries {
@@ -1407,7 +1615,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
 
                     let fields_count = entry.fields.len() * 2;
                     batch_writer.write_slice(b"*").await?;
-                    batch_writer.write_slice(fields_count.to_string().as_bytes()).await?;
+                    batch_writer
+                        .write_slice(fields_count.to_string().as_bytes())
+                        .await?;
                     batch_writer.write_slice(b"\r\n").await?;
 
                     for (f, v) in entry.fields {
@@ -1421,7 +1631,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'xlen' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'xlen' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1431,21 +1643,27 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let key = match args.next() {
             Some(k) => k,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'xrange' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'xrange' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let start_raw = match args.next() {
             Some(s) => s,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'xrange' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'xrange' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
         let end_raw = match args.next() {
             Some(e) => e,
             None => {
-                batch_writer.write_slice(b"-ERR wrong number of arguments for 'xrange' command\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR wrong number of arguments for 'xrange' command\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1457,7 +1675,8 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         let end_id = if end_raw == b"+" {
             crate::db::StreamId::new(u64::MAX, u64::MAX)
         } else {
-            crate::db::StreamId::parse(end_raw).unwrap_or(crate::db::StreamId::new(u64::MAX, u64::MAX))
+            crate::db::StreamId::parse(end_raw)
+                .unwrap_or(crate::db::StreamId::new(u64::MAX, u64::MAX))
         };
         let mut count = None;
         if let Some(opt) = args.next() {
@@ -1471,7 +1690,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
         }
         let entries = cache.xrange(key, start_id, end_id, count);
         batch_writer.write_slice(b"*").await?;
-        batch_writer.write_slice(entries.len().to_string().as_bytes()).await?;
+        batch_writer
+            .write_slice(entries.len().to_string().as_bytes())
+            .await?;
         batch_writer.write_slice(b"\r\n").await?;
         for entry in entries {
             batch_writer.write_slice(b"*2\r\n").await?;
@@ -1480,7 +1701,9 @@ pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
 
             let fields_count = entry.fields.len() * 2;
             batch_writer.write_slice(b"*").await?;
-            batch_writer.write_slice(fields_count.to_string().as_bytes()).await?;
+            batch_writer
+                .write_slice(fields_count.to_string().as_bytes())
+                .await?;
             batch_writer.write_slice(b"\r\n").await?;
             for (f, v) in entry.fields {
                 batch_writer.write_bulk_string(&f).await?;
@@ -1511,14 +1734,14 @@ pub async fn execute_command_with_aof<W: AsyncWriteExt + Unpin>(
     let mut conn_acl = ConnectionAcl::default();
     let mut txn_state = TransactionState::new();
 
-        GLOBAL_ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
-        struct ConnGuard;
-        impl Drop for ConnGuard {
-            fn drop(&mut self) {
-                GLOBAL_ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
-            }
+    GLOBAL_ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+    struct ConnGuard;
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            GLOBAL_ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         }
-        let _guard = ConnGuard;
+    }
+    let _guard = ConnGuard;
     let (repl_tx, _repl_rx) = replication::replica_channel(16);
     execute_command_with_repl(
         frame,
@@ -1547,7 +1770,16 @@ pub async fn execute_command_full<W: AsyncWriteExt + Unpin>(
     batch_writer: &mut BatchWriter<'_, W>,
 ) -> std::io::Result<()> {
     let dummy_aof = AofEngine::new("default.aof", aof::AofSyncMode::No);
-    execute_command_with_aof(frame, cache, pubsub_hub, &dummy_aof, client_id, tx, batch_writer).await
+    execute_command_with_aof(
+        frame,
+        cache,
+        pubsub_hub,
+        &dummy_aof,
+        client_id,
+        tx,
+        batch_writer,
+    )
+    .await
 }
 
 /// Executes a parsed RESP frame against the thread-local database and writes the response into `batch_writer`.
@@ -1642,6 +1874,11 @@ impl LatencyHistogram {
     }
 
     pub fn p50_p99_micros(&self) -> (f64, f64) {
+        let (p50, _, p99) = self.p50_p95_p99_micros();
+        (p50, p99)
+    }
+
+    pub fn p50_p95_p99_micros(&self) -> (f64, f64, f64) {
         let mut counts = [0u64; 64];
         let mut total = 0u64;
         for (i, b) in self.buckets.iter().enumerate() {
@@ -1650,26 +1887,33 @@ impl LatencyHistogram {
             total += c;
         }
         if total == 0 {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         let target_p50 = (total as f64 * 0.50).ceil() as u64;
+        let target_p95 = (total as f64 * 0.95).ceil() as u64;
         let target_p99 = (total as f64 * 0.99).ceil() as u64;
         let mut cum = 0u64;
         let mut p50 = 0.0;
+        let mut p95 = 0.0;
         let mut p99 = 0.0;
         let mut got_p50 = false;
+        let mut got_p95 = false;
         for (i, &c) in counts.iter().enumerate() {
             cum += c;
             if !got_p50 && cum >= target_p50 {
                 p50 = Self::bucket_upper_micros(i);
                 got_p50 = true;
             }
+            if !got_p95 && cum >= target_p95 {
+                p95 = Self::bucket_upper_micros(i);
+                got_p95 = true;
+            }
             if cum >= target_p99 {
                 p99 = Self::bucket_upper_micros(i);
                 break;
             }
         }
-        (p50, p99)
+        (p50, p95, p99)
     }
 }
 
@@ -1716,13 +1960,25 @@ pub fn parse_memory_limit(raw: &str) -> Option<usize> {
         return Some(0);
     }
     if let Some(num) = s.strip_suffix("gb").or_else(|| s.strip_suffix('g')) {
-        return num.trim().parse::<usize>().ok().map(|n| n.saturating_mul(1024 * 1024 * 1024));
+        return num
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.saturating_mul(1024 * 1024 * 1024));
     }
     if let Some(num) = s.strip_suffix("mb").or_else(|| s.strip_suffix('m')) {
-        return num.trim().parse::<usize>().ok().map(|n| n.saturating_mul(1024 * 1024));
+        return num
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.saturating_mul(1024 * 1024));
     }
     if let Some(num) = s.strip_suffix("kb").or_else(|| s.strip_suffix('k')) {
-        return num.trim().parse::<usize>().ok().map(|n| n.saturating_mul(1024));
+        return num
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.saturating_mul(1024));
     }
     s.parse::<usize>().ok()
 }
@@ -1740,8 +1996,8 @@ pub fn parse_eviction_policy(raw: &str) -> crate::db::EvictionPolicy {
 
 impl ServerRuntimeConfig {
     pub fn from_env(bind_addr: &str) -> Self {
-        let studio_addr = std::env::var("STUDIO_BIND_ADDR")
-            .unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+        let studio_addr =
+            std::env::var("STUDIO_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
         let data_dir = std::env::var("VELDIS_DATA_DIR").unwrap_or_else(|_| ".".to_string());
         let _ = std::fs::create_dir_all(&data_dir);
         let dir_clean = data_dir.trim_end_matches('/');
@@ -1797,11 +2053,17 @@ impl ServerRuntimeConfig {
             .unwrap_or(crate::db::EvictionPolicy::AllKeysLru);
 
         let tls_config = match (
-            std::env::var("VELDIS_TLS_CERT").ok().filter(|s| !s.is_empty()),
-            std::env::var("VELDIS_TLS_KEY").ok().filter(|s| !s.is_empty()),
+            std::env::var("VELDIS_TLS_CERT")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            std::env::var("VELDIS_TLS_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
         ) {
             (Some(cert), Some(key)) => {
-                let ca = std::env::var("VELDIS_TLS_CA").ok().filter(|s| !s.is_empty());
+                let ca = std::env::var("VELDIS_TLS_CA")
+                    .ok()
+                    .filter(|s| !s.is_empty());
                 match crate::security::load_tls_config_from_files(&cert, &key, ca.as_deref()) {
                     Ok(cfg) => Some(cfg),
                     Err(e) => {
@@ -1843,6 +2105,7 @@ pub struct ServerContext {
     pub acl: AclEngine,
     pub vector_engine: crate::vector::SharedVectorEngine,
     pub lua_registry: crate::lua_engine::SharedLuaRegistry,
+    pub repl_hub: crate::replication::SharedReplicationHub,
     pub latency: Arc<LatencyHistogram>,
     pub core_ops: Arc<Vec<CachePaddedAtomicU64>>,
     pub config: ServerRuntimeConfig,
@@ -1859,10 +2122,19 @@ impl ServerContext {
         }
         cache.set_eviction_policy(config.eviction_policy);
 
+        let vector_engine = crate::vector::SharedVectorEngine::new();
+
         if std::path::Path::new(&config.snapshot_path).exists() {
-            match crate::snapshot::load_snapshot(&cache, &config.snapshot_path) {
-                Ok(n) if n > 0 => {
-                    println!("Loaded {n} keys from snapshot ({})", config.snapshot_path);
+            match crate::snapshot::load_snapshot_with_vectors(
+                &cache,
+                &vector_engine,
+                &config.snapshot_path,
+            ) {
+                Ok((n, v)) if n > 0 || v > 0 => {
+                    println!(
+                        "Loaded {n} keys and {v} vector indexes from snapshot ({})",
+                        config.snapshot_path
+                    );
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -1871,9 +2143,13 @@ impl ServerContext {
             }
         }
 
-        let aof = if config.aof_enabled && config.aof_sync_mode != crate::aof::AofSyncMode::No {
-            let engine = crate::aof::SharedAofEngine::new(&config.aof_path, config.aof_sync_mode);
-            let replayed = engine.replay_shared(&cache)?;
+        let aof = if config.aof_enabled {
+            let engine = crate::aof::SharedAofEngine::with_enabled(
+                &config.aof_path,
+                true,
+                config.aof_sync_mode,
+            );
+            let replayed = engine.replay_shared_with_vectors(&cache, Some(&vector_engine))?;
             if replayed > 0 {
                 println!(
                     "Recovered {replayed} operations from AOF ({})",
@@ -1883,7 +2159,7 @@ impl ServerContext {
             let _writer_handle = engine.spawn_writer_thread()?;
             engine
         } else {
-            crate::aof::SharedAofEngine::new("", crate::aof::AofSyncMode::No)
+            crate::aof::SharedAofEngine::with_enabled("", false, crate::aof::AofSyncMode::No)
         };
 
         let acl = AclEngine::new();
@@ -1915,12 +2191,18 @@ impl ServerContext {
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(8080);
 
+        let repl_hub = crate::replication::SharedReplicationHub::new(
+            crate::replication::DEFAULT_REPL_BACKLOG_SIZE,
+            client_port,
+        );
+
         Ok(Self {
             cache,
             aof,
             acl,
-            vector_engine: crate::vector::SharedVectorEngine::new(),
+            vector_engine,
             lua_registry: crate::lua_engine::SharedLuaRegistry::new(),
+            repl_hub,
             latency: Arc::new(LatencyHistogram::new()),
             core_ops: Arc::new(core_ops),
             config,
@@ -1993,6 +2275,195 @@ fn format_f64_score(score: f64) -> String {
     }
 }
 
+#[inline]
+fn log_write_cmd(aof: &crate::aof::SharedAofEngine, ctx: Option<&ServerContext>, args: &[&[u8]]) {
+    if aof.is_enabled() {
+        aof.append_cmd(args);
+    }
+    if let Some(c) = ctx {
+        c.repl_hub.record_cmd_and_broadcast(args);
+    }
+}
+
+#[inline]
+fn log_set_write(
+    aof: &crate::aof::SharedAofEngine,
+    ctx: Option<&ServerContext>,
+    key: &[u8],
+    val: &[u8],
+    abs_epoch_ms: Option<u64>,
+) {
+    if aof.is_enabled() {
+        aof.append_set_at(key, val, abs_epoch_ms);
+    }
+    if let Some(c) = ctx {
+        match abs_epoch_ms {
+            Some(ts) => {
+                let mut buf = [0u8; 24];
+                let n = write_usize_to_buf(ts as usize, &mut buf);
+                c.repl_hub
+                    .record_cmd_and_broadcast(&[b"SET", key, val, b"PXAT", &buf[..n]]);
+            }
+            None => {
+                c.repl_hub.record_cmd_and_broadcast(&[b"SET", key, val]);
+            }
+        }
+    }
+}
+
+fn exec_set_shared<'a>(
+    mut args: impl Iterator<Item = &'a [u8]>,
+    cache: &crate::db::SharedCache,
+    aof: &crate::aof::SharedAofEngine,
+    ctx: Option<&ServerContext>,
+    out: &mut Vec<u8>,
+) {
+    let (Some(key), Some(val)) = (args.next(), args.next()) else {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'set' command\r\n");
+        return;
+    };
+    let mut cond = crate::db::SetCondition::Always;
+    let mut saw_nx = false;
+    let mut saw_xx = false;
+    let mut return_get = false;
+    let mut expiry = crate::db::SetExpiry::Persist;
+    let mut expiry_count = 0u8;
+
+    while let Some(opt) = args.next() {
+        if opt.eq_ignore_ascii_case(b"EX") {
+            expiry_count += 1;
+            let Some(secs) = args.next().and_then(parse_i64_slice) else {
+                out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+                return;
+            };
+            if secs <= 0 {
+                out.extend_from_slice(b"-ERR invalid expire time in 'set' command\r\n");
+                return;
+            }
+            expiry = crate::db::SetExpiry::RelativeMs((secs as u64).saturating_mul(1000));
+        } else if opt.eq_ignore_ascii_case(b"PX") {
+            expiry_count += 1;
+            let Some(ms) = args.next().and_then(parse_i64_slice) else {
+                out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+                return;
+            };
+            if ms <= 0 {
+                out.extend_from_slice(b"-ERR invalid expire time in 'set' command\r\n");
+                return;
+            }
+            expiry = crate::db::SetExpiry::RelativeMs(ms as u64);
+        } else if opt.eq_ignore_ascii_case(b"EXAT") {
+            expiry_count += 1;
+            let Some(unix_s) = args.next().and_then(parse_i64_slice) else {
+                out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+                return;
+            };
+            if unix_s <= 0 {
+                out.extend_from_slice(b"-ERR invalid expire time in 'set' command\r\n");
+                return;
+            }
+            expiry = crate::db::SetExpiry::AbsoluteEpochMs((unix_s as u64).saturating_mul(1000));
+        } else if opt.eq_ignore_ascii_case(b"PXAT") {
+            expiry_count += 1;
+            let Some(unix_ms) = args.next().and_then(parse_i64_slice) else {
+                out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+                return;
+            };
+            if unix_ms <= 0 {
+                out.extend_from_slice(b"-ERR invalid expire time in 'set' command\r\n");
+                return;
+            }
+            expiry = crate::db::SetExpiry::AbsoluteEpochMs(unix_ms as u64);
+        } else if opt.eq_ignore_ascii_case(b"KEEPTTL") {
+            expiry_count += 1;
+            expiry = crate::db::SetExpiry::KeepTtl;
+        } else if opt.eq_ignore_ascii_case(b"NX") {
+            saw_nx = true;
+            cond = crate::db::SetCondition::OnlyIfAbsent;
+        } else if opt.eq_ignore_ascii_case(b"XX") {
+            saw_xx = true;
+            cond = crate::db::SetCondition::OnlyIfPresent;
+        } else if opt.eq_ignore_ascii_case(b"GET") {
+            return_get = true;
+        } else {
+            out.extend_from_slice(b"-ERR syntax error\r\n");
+            return;
+        }
+    }
+
+    if (saw_nx && saw_xx) || expiry_count > 1 {
+        out.extend_from_slice(b"-ERR syntax error\r\n");
+        return;
+    }
+
+    if cond == crate::db::SetCondition::Always
+        && expiry == crate::db::SetExpiry::Persist
+        && !return_get
+    {
+        match cache.set_checked(key, val, None) {
+            Ok(()) => {
+                log_set_write(aof, ctx, key, val, None);
+                out.extend_from_slice(RESP_OK);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        return;
+    }
+
+    // Check past EXAT/PXAT edge case: if key doesn't need NX/XX skip, expired deadline deletes key
+    if let crate::db::SetExpiry::AbsoluteEpochMs(abs_ms) = expiry {
+        if abs_ms <= crate::db::now_epoch_ms() {
+            let prev = if return_get { cache.get(key) } else { None };
+            let should_act = match cond {
+                crate::db::SetCondition::Always => true,
+                crate::db::SetCondition::OnlyIfAbsent => !cache.contains_key(key),
+                crate::db::SetCondition::OnlyIfPresent => cache.contains_key(key),
+            };
+            if should_act && cache.del(key) {
+                log_write_cmd(aof, ctx, &[b"DEL", key]);
+            }
+            if return_get {
+                match prev {
+                    Some(v) => write_bulk_out(out, &v),
+                    None => out.extend_from_slice(RESP_NULL),
+                }
+            } else if should_act {
+                out.extend_from_slice(RESP_OK);
+            } else {
+                out.extend_from_slice(RESP_NULL);
+            }
+            return;
+        }
+    }
+
+    match cache.set_options(key, val, cond, expiry, return_get) {
+        Ok(res) => {
+            if res.applied {
+                log_set_write(aof, ctx, key, val, res.deadline_epoch_ms);
+            }
+            if return_get {
+                match res.previous {
+                    Some(prev) => write_bulk_out(out, &prev),
+                    None => out.extend_from_slice(RESP_NULL),
+                }
+            } else if res.applied {
+                out.extend_from_slice(RESP_OK);
+            } else {
+                out.extend_from_slice(RESP_NULL);
+            }
+        }
+        Err(e) => {
+            out.push(b'-');
+            out.extend_from_slice(e.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+}
+
 /// Synchronously executes a RESP frame against `SharedCache` + `SharedAofEngine`, appending RESP bytes directly into `out`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_sync_shared(
@@ -2010,7 +2481,6 @@ pub fn execute_sync_shared(
         return SyncExecOutcome::Continue;
     };
 
-    // Fast uppercase dispatch using first byte + case-insensitive compare
     // Auth & connection setup commands are allowed prior to authentication
     let is_auth_cmd = cmd.eq_ignore_ascii_case(b"AUTH");
     let is_quit_cmd = cmd.eq_ignore_ascii_case(b"QUIT");
@@ -2043,10 +2513,7 @@ pub fn execute_sync_shared(
             return SyncExecOutcome::Continue;
         };
         let (user, pass) = match args.next() {
-            Some(second) => (
-                std::str::from_utf8(first).unwrap_or("default"),
-                second,
-            ),
+            Some(second) => (std::str::from_utf8(first).unwrap_or("default"), second),
             None => ("default", first),
         };
         match acl_engine.authenticate(user, pass) {
@@ -2100,15 +2567,27 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-NOAUTH Authentication required.\r\n");
             return SyncExecOutcome::Continue;
         }
-        if resp3 {
-            out.extend_from_slice(
-                b"%7\r\n$6\r\nserver\r\n$6\r\nveldis\r\n$7\r\nversion\r\n$5\r\n2.0.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
-            );
+        let mode_str = if crate::cluster::is_cluster_enabled() {
+            "cluster"
         } else {
-            out.extend_from_slice(
-                b"*14\r\n$6\r\nserver\r\n$6\r\nveldis\r\n$7\r\nversion\r\n$5\r\n2.0.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
-            );
-        }
+            "standalone"
+        };
+        let role_str = if ctx.is_some_and(|c| c.repl_hub.is_replica_role()) {
+            "replica"
+        } else {
+            "master"
+        };
+        let prefix = if resp3 { "%7\r\n" } else { "*14\r\n" };
+        let proto_n = if resp3 { 3 } else { 2 };
+        let payload = format!(
+            "{prefix}$6\r\nserver\r\n$6\r\nveldis\r\n$7\r\nversion\r\n$5\r\n2.1.0\r\n\
+             $5\r\nproto\r\n:{proto_n}\r\n$2\r\nid\r\n:1\r\n\
+             $4\r\nmode\r\n${}\r\n{mode_str}\r\n\
+             $4\r\nrole\r\n${}\r\n{role_str}\r\n$7\r\nmodules\r\n*0\r\n",
+            mode_str.len(),
+            role_str.len()
+        );
+        out.extend_from_slice(payload.as_bytes());
         return SyncExecOutcome::Continue;
     }
 
@@ -2119,6 +2598,9 @@ pub fn execute_sync_shared(
             || cmd.eq_ignore_ascii_case(b"SAVE")
             || cmd.eq_ignore_ascii_case(b"BGSAVE")
             || cmd.eq_ignore_ascii_case(b"BGREWRITEAOF")
+            || cmd.eq_ignore_ascii_case(b"REPLICAOF")
+            || cmd.eq_ignore_ascii_case(b"SLAVEOF")
+            || cmd.eq_ignore_ascii_case(b"CLUSTER")
         {
             acl::CAT_ADMIN
         } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
@@ -2126,6 +2608,7 @@ pub fn execute_sync_shared(
         } else if cmd.eq_ignore_ascii_case(b"GET")
             || cmd.eq_ignore_ascii_case(b"MGET")
             || cmd.eq_ignore_ascii_case(b"STRLEN")
+            || cmd.eq_ignore_ascii_case(b"GETRANGE")
             || cmd.eq_ignore_ascii_case(b"EXISTS")
             || cmd.eq_ignore_ascii_case(b"TTL")
             || cmd.eq_ignore_ascii_case(b"PTTL")
@@ -2173,6 +2656,9 @@ pub fn execute_sync_shared(
             || cmd.eq_ignore_ascii_case(b"MULTI")
             || cmd.eq_ignore_ascii_case(b"EXEC")
             || cmd.eq_ignore_ascii_case(b"DISCARD")
+            || cmd.eq_ignore_ascii_case(b"WATCH")
+            || cmd.eq_ignore_ascii_case(b"UNWATCH")
+            || cmd.eq_ignore_ascii_case(b"ASKING")
         {
             acl::CAT_CONNECTION
         } else {
@@ -2185,80 +2671,24 @@ pub fn execute_sync_shared(
         }
     }
 
-    // Ultra-fast standalone dispatch for top 4 hot commands when not in cluster/MULTI
+    // Ultra-fast standalone dispatch for top 3 hot commands when not in cluster/MULTI
     if !txn_state.in_multi && !crate::cluster::is_cluster_enabled() {
         if cmd.eq_ignore_ascii_case(b"GET") {
             let Some(key) = args.next() else {
                 out.extend_from_slice(b"-ERR wrong number of arguments for 'get' command\r\n");
                 return SyncExecOutcome::Continue;
             };
-            if cache.with_value(key, |val| write_bulk_out(out, val)).is_none() {
+            if cache
+                .with_value(key, |val| write_bulk_out(out, val))
+                .is_none()
+            {
                 out.extend_from_slice(RESP_NULL);
             }
             return SyncExecOutcome::Continue;
         }
 
         if cmd.eq_ignore_ascii_case(b"SET") {
-            let (Some(key), Some(val)) = (args.next(), args.next()) else {
-                out.extend_from_slice(b"-ERR wrong number of arguments for 'set' command\r\n");
-                return SyncExecOutcome::Continue;
-            };
-            let mut ttl: Option<std::time::Duration> = None;
-            let mut only_nx = false;
-            let mut only_xx = false;
-            while let Some(opt) = args.next() {
-                if opt.eq_ignore_ascii_case(b"EX") {
-                    if let Some(sec_bytes) = args.next().and_then(parse_u64_slice) {
-                        ttl = Some(std::time::Duration::from_secs(sec_bytes));
-                    } else {
-                        out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
-                        return SyncExecOutcome::Continue;
-                    }
-                } else if opt.eq_ignore_ascii_case(b"PX") {
-                    if let Some(ms_bytes) = args.next().and_then(parse_u64_slice) {
-                        ttl = Some(std::time::Duration::from_millis(ms_bytes));
-                    } else {
-                        out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
-                        return SyncExecOutcome::Continue;
-                    }
-                } else if opt.eq_ignore_ascii_case(b"NX") {
-                    only_nx = true;
-                } else if opt.eq_ignore_ascii_case(b"XX") {
-                    only_xx = true;
-                }
-            }
-            if only_nx && only_xx {
-                out.extend_from_slice(b"-ERR syntax error\r\n");
-                return SyncExecOutcome::Continue;
-            }
-            if only_nx {
-                if cache.set_nx(key, val, ttl) {
-                    aof.append_set(key, val, ttl);
-                    out.extend_from_slice(RESP_OK);
-                } else {
-                    out.extend_from_slice(RESP_NULL);
-                }
-            } else if only_xx {
-                if cache.contains_key(key) {
-                    if let Some(d) = ttl {
-                        cache.set_with_ttl(key, val, d);
-                    } else {
-                        cache.set(key, val);
-                    }
-                    aof.append_set(key, val, ttl);
-                    out.extend_from_slice(RESP_OK);
-                } else {
-                    out.extend_from_slice(RESP_NULL);
-                }
-            } else {
-                if let Some(d) = ttl {
-                    cache.set_with_ttl(key, val, d);
-                } else {
-                    cache.set(key, val);
-                }
-                aof.append_set(key, val, ttl);
-                out.extend_from_slice(RESP_OK);
-            }
+            exec_set_shared(args, cache, aof, ctx, out);
             return SyncExecOutcome::Continue;
         }
 
@@ -2283,11 +2713,19 @@ pub fn execute_sync_shared(
         if top.enabled && !cmd.eq_ignore_ascii_case(b"CLUSTER") {
             let keys = extract_keys_from_frame(frame);
             if let Some(primary_key) = keys.first() {
-                let slot = crate::db::key_slot(primary_key);
+                let first_slot = crate::db::key_slot(primary_key);
+                for extra_k in &keys[1..] {
+                    if crate::db::key_slot(extra_k) != first_slot {
+                        out.extend_from_slice(
+                            b"-CROSSSLOT Keys in request don't hash to the same slot\r\n",
+                        );
+                        return SyncExecOutcome::Continue;
+                    }
+                }
                 let key_exists = cache.contains_key(primary_key);
                 let asking = txn_state.asking;
                 txn_state.asking = false;
-                match top.check_key_slot(slot, key_exists, asking) {
+                match top.check_key_slot(first_slot, key_exists, asking) {
                     crate::cluster::RedirectDecision::Local => {}
                     crate::cluster::RedirectDecision::Moved { slot, target_addr } => {
                         let s = format!("-MOVED {slot} {target_addr}\r\n");
@@ -2308,7 +2746,31 @@ pub fn execute_sync_shared(
         }
     }
 
-    // Transaction control
+    // Optimistic locking & transaction control
+    if cmd.eq_ignore_ascii_case(b"WATCH") {
+        if txn_state.in_multi {
+            out.extend_from_slice(b"-ERR WATCH inside MULTI is not allowed\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let keys: Vec<&[u8]> = args.collect();
+        if keys.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'watch' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        for k in keys {
+            let ver = cache.watch_key_version(k);
+            txn_state.watched.push((k.to_vec(), ver));
+        }
+        out.extend_from_slice(RESP_OK);
+        return SyncExecOutcome::Continue;
+    }
+
+    if cmd.eq_ignore_ascii_case(b"UNWATCH") {
+        txn_state.clear_watched();
+        out.extend_from_slice(RESP_OK);
+        return SyncExecOutcome::Continue;
+    }
+
     if cmd.eq_ignore_ascii_case(b"MULTI") {
         if txn_state.in_multi {
             out.extend_from_slice(b"-ERR MULTI calls can not be nested\r\n");
@@ -2323,6 +2785,7 @@ pub fn execute_sync_shared(
     if cmd.eq_ignore_ascii_case(b"DISCARD") {
         if txn_state.in_multi {
             txn_state.reset();
+            txn_state.clear_watched();
             out.extend_from_slice(RESP_OK);
         } else {
             out.extend_from_slice(b"-ERR DISCARD without MULTI\r\n");
@@ -2346,10 +2809,18 @@ pub fn execute_sync_shared(
                 );
             }
             txn_state.reset();
+            txn_state.clear_watched();
+            return SyncExecOutcome::Continue;
+        }
+        if !cache.verify_watched(&txn_state.watched) {
+            txn_state.reset();
+            txn_state.clear_watched();
+            out.extend_from_slice(b"*-1\r\n");
             return SyncExecOutcome::Continue;
         }
         let queued = std::mem::take(&mut txn_state.queue);
         txn_state.reset();
+        txn_state.clear_watched();
         out.push(b'*');
         write_usize_out(out, queued.len());
         out.extend_from_slice(b"\r\n");
@@ -2362,27 +2833,31 @@ pub fn execute_sync_shared(
     }
 
     if txn_state.in_multi {
-        let keys = extract_keys_from_frame(frame);
-        let mut cross_slot = false;
-        for key in &keys {
-            let slot = crate::db::key_slot(key);
-            match txn_state.expected_slot {
-                Some(expected) if expected != slot => {
-                    cross_slot = true;
-                    break;
+        if crate::cluster::is_cluster_enabled() {
+            let keys = extract_keys_from_frame(frame);
+            let mut cross_slot = false;
+            for key in &keys {
+                let slot = crate::db::key_slot(key);
+                match txn_state.expected_slot {
+                    Some(expected) if expected != slot => {
+                        cross_slot = true;
+                        break;
+                    }
+                    None => txn_state.expected_slot = Some(slot),
+                    _ => {}
                 }
-                None => txn_state.expected_slot = Some(slot),
-                _ => {}
+            }
+            if cross_slot {
+                txn_state.aborted = true;
+                txn_state.cross_slot_error = true;
+                out.extend_from_slice(
+                    b"-CROSSSLOT Keys in MULTI block hash to different slots\r\n",
+                );
+                return SyncExecOutcome::Continue;
             }
         }
-        if cross_slot {
-            txn_state.aborted = true;
-            txn_state.cross_slot_error = true;
-            out.extend_from_slice(b"-CROSSSLOT Keys in MULTI block hash to different cores\r\n");
-        } else {
-            txn_state.queue.push(serialize_frame_to_bytes(frame));
-            out.extend_from_slice(b"+QUEUED\r\n");
-        }
+        txn_state.queue.push(serialize_frame_to_bytes(frame));
+        out.extend_from_slice(b"+QUEUED\r\n");
         return SyncExecOutcome::Continue;
     }
 
@@ -2392,68 +2867,96 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR wrong number of arguments for 'get' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        if cache.with_value(key, |val| write_bulk_out(out, val)).is_none() {
+        if cache
+            .with_value(key, |val| write_bulk_out(out, val))
+            .is_none()
+        {
             out.extend_from_slice(RESP_NULL);
         }
     } else if cmd.eq_ignore_ascii_case(b"SET") {
-        let (Some(key), Some(val)) = (args.next(), args.next()) else {
-            out.extend_from_slice(b"-ERR wrong number of arguments for 'set' command\r\n");
-            return SyncExecOutcome::Continue;
-        };
-        let mut ttl: Option<std::time::Duration> = None;
-        while let Some(opt) = args.next() {
-            if opt.eq_ignore_ascii_case(b"EX") {
-                if let Some(s) = args.next().and_then(parse_u64_slice) {
-                    ttl = Some(std::time::Duration::from_secs(s));
-                }
-            } else if opt.eq_ignore_ascii_case(b"PX") {
-                if let Some(ms) = args.next().and_then(parse_u64_slice) {
-                    ttl = Some(std::time::Duration::from_millis(ms));
-                }
-            }
-        }
-        if let Some(d) = ttl {
-            cache.set_with_ttl(key, val, d);
-        } else {
-            cache.set(key, val);
-        }
-        aof.append_set(key, val, ttl);
-        out.extend_from_slice(RESP_OK);
+        exec_set_shared(args, cache, aof, ctx, out);
     } else if cmd.eq_ignore_ascii_case(b"SETEX") {
-        let (Some(key), Some(secs), Some(val)) =
-            (args.next(), args.next().and_then(parse_u64_slice), args.next())
-        else {
+        let (Some(key), Some(secs), Some(val)) = (
+            args.next(),
+            args.next().and_then(parse_i64_slice),
+            args.next(),
+        ) else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'setex' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        let d = std::time::Duration::from_secs(secs);
-        cache.set_with_ttl(key, val, d);
-        aof.append_set(key, val, Some(d));
-        out.extend_from_slice(RESP_OK);
+        if secs <= 0 {
+            out.extend_from_slice(b"-ERR invalid expire time in 'setex' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let exp = crate::db::SetExpiry::RelativeMs((secs as u64).saturating_mul(1000));
+        match cache.set_options(key, val, crate::db::SetCondition::Always, exp, false) {
+            Ok(res) => {
+                log_set_write(aof, ctx, key, val, res.deadline_epoch_ms);
+                out.extend_from_slice(RESP_OK);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
     } else if cmd.eq_ignore_ascii_case(b"PSETEX") {
-        let (Some(key), Some(ms), Some(val)) =
-            (args.next(), args.next().and_then(parse_u64_slice), args.next())
-        else {
+        let (Some(key), Some(ms), Some(val)) = (
+            args.next(),
+            args.next().and_then(parse_i64_slice),
+            args.next(),
+        ) else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'psetex' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        let d = std::time::Duration::from_millis(ms);
-        cache.set_with_ttl(key, val, d);
-        aof.append_set(key, val, Some(d));
-        out.extend_from_slice(RESP_OK);
+        if ms <= 0 {
+            out.extend_from_slice(b"-ERR invalid expire time in 'psetex' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let exp = crate::db::SetExpiry::RelativeMs(ms as u64);
+        match cache.set_options(key, val, crate::db::SetCondition::Always, exp, false) {
+            Ok(res) => {
+                log_set_write(aof, ctx, key, val, res.deadline_epoch_ms);
+                out.extend_from_slice(RESP_OK);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
     } else if cmd.eq_ignore_ascii_case(b"SETNX") {
         let (Some(key), Some(val)) = (args.next(), args.next()) else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'setnx' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        if cache.set_nx(key, val, None) {
-            aof.append_set(key, val, None);
-            write_int_out(out, 1);
-        } else {
-            write_int_out(out, 0);
+        match cache.set_options(
+            key,
+            val,
+            crate::db::SetCondition::OnlyIfAbsent,
+            crate::db::SetExpiry::Persist,
+            false,
+        ) {
+            Ok(res) => {
+                if res.applied {
+                    log_set_write(aof, ctx, key, val, None);
+                    write_int_out(out, 1);
+                } else {
+                    write_int_out(out, 0);
+                }
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
         }
     } else if cmd.eq_ignore_ascii_case(b"MGET") {
         let keys: Vec<&[u8]> = args.collect();
+        if keys.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'mget' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
         out.push(b'*');
         write_usize_out(out, keys.len());
         out.extend_from_slice(b"\r\n");
@@ -2463,22 +2966,71 @@ pub fn execute_sync_shared(
             }
         }
     } else if cmd.eq_ignore_ascii_case(b"MSET") {
-        let pairs: Vec<&[u8]> = args.collect();
-        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+        let raw: Vec<&[u8]> = args.collect();
+        if raw.is_empty() || !raw.len().is_multiple_of(2) {
             out.extend_from_slice(b"-ERR wrong number of arguments for MSET\r\n");
             return SyncExecOutcome::Continue;
         }
-        for chunk in pairs.as_chunks::<2>().0 {
-            cache.set(chunk[0], chunk[1]);
-            aof.append_set(chunk[0], chunk[1], None);
+        let pairs: Vec<(&[u8], &[u8])> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0], c[1]))
+            .collect();
+        match cache.mset_atomic(&pairs) {
+            Ok(()) => {
+                let mut cmd_parts = Vec::with_capacity(raw.len() + 1);
+                cmd_parts.push(b"MSET".as_slice());
+                cmd_parts.extend_from_slice(&raw);
+                log_write_cmd(aof, ctx, &cmd_parts);
+                out.extend_from_slice(RESP_OK);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
         }
-        out.extend_from_slice(RESP_OK);
+    } else if cmd.eq_ignore_ascii_case(b"MSETNX") {
+        let raw: Vec<&[u8]> = args.collect();
+        if raw.is_empty() || !raw.len().is_multiple_of(2) {
+            out.extend_from_slice(b"-ERR wrong number of arguments for MSETNX\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let pairs: Vec<(&[u8], &[u8])> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0], c[1]))
+            .collect();
+        match cache.mset_nx_atomic(&pairs) {
+            Ok(true) => {
+                let mut cmd_parts = Vec::with_capacity(raw.len() + 1);
+                cmd_parts.push(b"MSETNX".as_slice());
+                cmd_parts.extend_from_slice(&raw);
+                log_write_cmd(aof, ctx, &cmd_parts);
+                write_int_out(out, 1);
+            }
+            Ok(false) => {
+                write_int_out(out, 0);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
     } else if cmd.eq_ignore_ascii_case(b"DEL") || cmd.eq_ignore_ascii_case(b"UNLINK") {
+        let keys: Vec<&[u8]> = args.collect();
+        if keys.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'del' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
         let mut removed = 0i64;
-        for key in args {
+        for key in keys {
             if cache.del(key) {
                 removed += 1;
-                aof.append_cmd(&[b"DEL", key]);
+                log_write_cmd(aof, ctx, &[b"DEL", key]);
             }
         }
         write_int_out(out, removed);
@@ -2489,10 +3041,51 @@ pub fn execute_sync_shared(
         };
         match cache.append(key, val) {
             Ok(len) => {
-                if aof.is_enabled() {
-                    aof.append_cmd(&[b"APPEND", key, val]);
-                }
+                log_write_cmd(aof, ctx, &[b"APPEND", key, val]);
                 write_int_out(out, len as i64);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"GETRANGE") {
+        let (Some(key), Some(start), Some(end)) = (
+            args.next(),
+            args.next().and_then(parse_i64_slice),
+            args.next().and_then(parse_i64_slice),
+        ) else {
+            out.extend_from_slice(
+                b"-ERR wrong number of arguments or invalid integer for 'getrange'\r\n",
+            );
+            return SyncExecOutcome::Continue;
+        };
+        match cache.getrange(key, start, end) {
+            Ok(sub) => write_bulk_out(out, &sub),
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SETRANGE") {
+        let (Some(key), Some(off_raw), Some(val)) = (args.next(), args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'setrange' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let Some(offset) = parse_i64_slice(off_raw) else {
+            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        if offset < 0 {
+            out.extend_from_slice(b"-ERR offset is out of range\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        match cache.setrange(key, offset as usize, val) {
+            Ok(new_len) => {
+                log_write_cmd(aof, ctx, &[b"SETRANGE", key, off_raw, val]);
+                write_int_out(out, new_len as i64);
             }
             Err(e) => {
                 out.push(b'-');
@@ -2520,9 +3113,7 @@ pub fn execute_sync_shared(
         };
         match cache.getdel(key) {
             Ok(Some(v)) => {
-                if aof.is_enabled() {
-                    aof.append_cmd(&[b"DEL", key]);
-                }
+                log_write_cmd(aof, ctx, &[b"DEL", key]);
                 write_bulk_out(out, &v);
             }
             Ok(None) => out.extend_from_slice(RESP_NULL),
@@ -2538,8 +3129,8 @@ pub fn execute_sync_shared(
             return SyncExecOutcome::Continue;
         };
         let ok = cache.persist(key);
-        if ok && aof.is_enabled() {
-            aof.append_cmd(&[b"PERSIST", key]);
+        if ok {
+            log_write_cmd(aof, ctx, &[b"PERSIST", key]);
         }
         write_int_out(out, i64::from(ok));
     } else if cmd.eq_ignore_ascii_case(b"RENAME") {
@@ -2549,9 +3140,7 @@ pub fn execute_sync_shared(
         };
         match cache.rename(old_k, new_k) {
             Ok(()) => {
-                if aof.is_enabled() {
-                    aof.append_cmd(&[b"RENAME", old_k, new_k]);
-                }
+                log_write_cmd(aof, ctx, &[b"RENAME", old_k, new_k]);
                 out.extend_from_slice(RESP_OK);
             }
             Err(e) => {
@@ -2573,13 +3162,11 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR wrong number of arguments for 'incr' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        match cache.incr_by(key, 1) {
-            Ok(v) => {
-                if aof.is_enabled() {
-                    let mut buf = [0u8; 24];
-                    let n = write_i64_to_buf(v, &mut buf);
-                    aof.append_set(key, &buf[..n], None);
-                }
+        match cache.incr_by_with_ttl(key, 1) {
+            Ok((v, exp_ms)) => {
+                let mut buf = [0u8; 24];
+                let n = write_i64_to_buf(v, &mut buf);
+                log_set_write(aof, ctx, key, &buf[..n], exp_ms);
                 write_int_out(out, v);
             }
             Err(e) => {
@@ -2593,13 +3180,11 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR wrong number of arguments for 'decr' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        match cache.incr_by(key, -1) {
-            Ok(v) => {
-                if aof.is_enabled() {
-                    let mut buf = [0u8; 24];
-                    let n = write_i64_to_buf(v, &mut buf);
-                    aof.append_set(key, &buf[..n], None);
-                }
+        match cache.incr_by_with_ttl(key, -1) {
+            Ok((v, exp_ms)) => {
+                let mut buf = [0u8; 24];
+                let n = write_i64_to_buf(v, &mut buf);
+                log_set_write(aof, ctx, key, &buf[..n], exp_ms);
                 write_int_out(out, v);
             }
             Err(e) => {
@@ -2610,21 +3195,27 @@ pub fn execute_sync_shared(
         }
     } else if cmd.eq_ignore_ascii_case(b"INCRBY") || cmd.eq_ignore_ascii_case(b"DECRBY") {
         let (Some(key), Some(delta)) = (args.next(), args.next().and_then(parse_i64_slice)) else {
-            out.extend_from_slice(b"-ERR wrong number of arguments or invalid integer\r\n");
+            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
             return SyncExecOutcome::Continue;
         };
         let signed = if cmd.eq_ignore_ascii_case(b"DECRBY") {
-            -delta
+            match delta.checked_neg() {
+                Some(n) => n,
+                None => {
+                    out.extend_from_slice(
+                        b"-ERR increment would produce NaN or Infinity / overflow\r\n",
+                    );
+                    return SyncExecOutcome::Continue;
+                }
+            }
         } else {
             delta
         };
-        match cache.incr_by(key, signed) {
-            Ok(v) => {
-                if aof.is_enabled() {
-                    let mut buf = [0u8; 24];
-                    let n = write_i64_to_buf(v, &mut buf);
-                    aof.append_set(key, &buf[..n], None);
-                }
+        match cache.incr_by_with_ttl(key, signed) {
+            Ok((v, exp_ms)) => {
+                let mut buf = [0u8; 24];
+                let n = write_i64_to_buf(v, &mut buf);
+                log_set_write(aof, ctx, key, &buf[..n], exp_ms);
                 write_int_out(out, v);
             }
             Err(e) => {
@@ -2634,29 +3225,95 @@ pub fn execute_sync_shared(
             }
         }
     } else if cmd.eq_ignore_ascii_case(b"EXPIRE") {
-        let (Some(key), Some(secs)) = (args.next(), args.next().and_then(parse_u64_slice)) else {
-            out.extend_from_slice(b"-ERR wrong number of arguments for 'expire' command\r\n");
+        let (Some(key), Some(secs)) = (args.next(), args.next().and_then(parse_i64_slice)) else {
+            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
             return SyncExecOutcome::Continue;
         };
-        let ok = cache.expire(key, std::time::Duration::from_secs(secs));
-        if ok && aof.is_enabled() {
-            let mut buf = [0u8; 24];
-            let n = write_usize_to_buf((secs.saturating_mul(1000)) as usize, &mut buf);
-            aof.append_cmd(&[b"PEXPIRE", key, &buf[..n]]);
+        if secs <= 0 {
+            let deleted = cache.del(key);
+            if deleted {
+                log_write_cmd(aof, ctx, &[b"DEL", key]);
+            }
+            write_int_out(out, i64::from(deleted));
+        } else {
+            let abs_ms =
+                crate::db::now_epoch_ms().saturating_add((secs as u64).saturating_mul(1000));
+            let ok = cache.expire_at_epoch_ms(key, abs_ms);
+            if ok {
+                let mut buf = [0u8; 24];
+                let n = write_usize_to_buf(abs_ms as usize, &mut buf);
+                log_write_cmd(aof, ctx, &[b"PEXPIREAT", key, &buf[..n]]);
+            }
+            write_int_out(out, i64::from(ok));
         }
-        write_int_out(out, i64::from(ok));
     } else if cmd.eq_ignore_ascii_case(b"PEXPIRE") {
-        let (Some(key), Some(ms)) = (args.next(), args.next().and_then(parse_u64_slice)) else {
-            out.extend_from_slice(b"-ERR wrong number of arguments for 'pexpire' command\r\n");
+        let (Some(key), Some(ms)) = (args.next(), args.next().and_then(parse_i64_slice)) else {
+            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
             return SyncExecOutcome::Continue;
         };
-        let ok = cache.expire(key, std::time::Duration::from_millis(ms));
-        if ok && aof.is_enabled() {
-            let mut buf = [0u8; 24];
-            let n = write_usize_to_buf(ms as usize, &mut buf);
-            aof.append_cmd(&[b"PEXPIRE", key, &buf[..n]]);
+        if ms <= 0 {
+            let deleted = cache.del(key);
+            if deleted {
+                log_write_cmd(aof, ctx, &[b"DEL", key]);
+            }
+            write_int_out(out, i64::from(deleted));
+        } else {
+            let abs_ms = crate::db::now_epoch_ms().saturating_add(ms as u64);
+            let ok = cache.expire_at_epoch_ms(key, abs_ms);
+            if ok {
+                let mut buf = [0u8; 24];
+                let n = write_usize_to_buf(abs_ms as usize, &mut buf);
+                log_write_cmd(aof, ctx, &[b"PEXPIREAT", key, &buf[..n]]);
+            }
+            write_int_out(out, i64::from(ok));
         }
-        write_int_out(out, i64::from(ok));
+    } else if cmd.eq_ignore_ascii_case(b"EXPIREAT") {
+        let (Some(key), Some(unix_s)) = (args.next(), args.next().and_then(parse_i64_slice)) else {
+            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let abs_ms = if unix_s <= 0 {
+            0
+        } else {
+            (unix_s as u64).saturating_mul(1000)
+        };
+        if abs_ms <= crate::db::now_epoch_ms() {
+            let deleted = cache.del(key);
+            if deleted {
+                log_write_cmd(aof, ctx, &[b"DEL", key]);
+            }
+            write_int_out(out, i64::from(deleted));
+        } else {
+            let ok = cache.expire_at_epoch_ms(key, abs_ms);
+            if ok {
+                let mut buf = [0u8; 24];
+                let n = write_usize_to_buf(abs_ms as usize, &mut buf);
+                log_write_cmd(aof, ctx, &[b"PEXPIREAT", key, &buf[..n]]);
+            }
+            write_int_out(out, i64::from(ok));
+        }
+    } else if cmd.eq_ignore_ascii_case(b"PEXPIREAT") {
+        let (Some(key), Some(unix_ms)) = (args.next(), args.next().and_then(parse_i64_slice))
+        else {
+            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let abs_ms = if unix_ms <= 0 { 0 } else { unix_ms as u64 };
+        if abs_ms <= crate::db::now_epoch_ms() {
+            let deleted = cache.del(key);
+            if deleted {
+                log_write_cmd(aof, ctx, &[b"DEL", key]);
+            }
+            write_int_out(out, i64::from(deleted));
+        } else {
+            let ok = cache.expire_at_epoch_ms(key, abs_ms);
+            if ok {
+                let mut buf = [0u8; 24];
+                let n = write_usize_to_buf(abs_ms as usize, &mut buf);
+                log_write_cmd(aof, ctx, &[b"PEXPIREAT", key, &buf[..n]]);
+            }
+            write_int_out(out, i64::from(ok));
+        }
     } else if cmd.eq_ignore_ascii_case(b"TTL") {
         let Some(key) = args.next() else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'ttl' command\r\n");
@@ -2724,7 +3381,10 @@ pub fn execute_sync_shared(
         write_int_out(out, cache.len() as i64);
     } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
         cache.clear();
-        aof.append_cmd(&[b"FLUSHDB"]);
+        if let Some(cctx) = ctx {
+            cctx.vector_engine.clear();
+        }
+        log_write_cmd(aof, ctx, &[b"FLUSHDB"]);
         out.extend_from_slice(RESP_OK);
     } else if cmd.eq_ignore_ascii_case(b"PING") {
         match args.next() {
@@ -2742,21 +3402,32 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR wrong number of arguments for 'hset' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        let pairs: Vec<&[u8]> = args.collect();
-        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+        let raw: Vec<&[u8]> = args.collect();
+        if raw.is_empty() || !raw.len().is_multiple_of(2) {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'hset' command\r\n");
             return SyncExecOutcome::Continue;
         }
-        let mut added = 0i64;
-        for pair in pairs.as_chunks::<2>().0 {
-            if cache.hset(key, pair[0], pair[1]) {
-                added += 1;
+        let pairs: Vec<(&[u8], &[u8])> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0], c[1]))
+            .collect();
+        match cache.hset_checked(key, &pairs) {
+            Ok(added) => {
+                let mut cmd_parts: Vec<&[u8]> = Vec::with_capacity(raw.len() + 2);
+                cmd_parts.push(b"HSET");
+                cmd_parts.push(key);
+                cmd_parts.extend_from_slice(&raw);
+                log_write_cmd(aof, ctx, &cmd_parts);
+                write_int_out(out, added as i64);
             }
-            if aof.is_enabled() {
-                aof.append_cmd(&[b"HSET", key, pair[0], pair[1]]);
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
             }
         }
-        write_int_out(out, added);
     } else if cmd.eq_ignore_ascii_case(b"HGET") {
         let (Some(key), Some(field)) = (args.next(), args.next()) else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'hget' command\r\n");
@@ -2775,9 +3446,7 @@ pub fn execute_sync_shared(
         for field in args {
             if cache.hdel(key, field) {
                 deleted += 1;
-                if aof.is_enabled() {
-                    aof.append_cmd(&[b"HDEL", key, field]);
-                }
+                log_write_cmd(aof, ctx, &[b"HDEL", key, field]);
             }
         }
         write_int_out(out, deleted);
@@ -2851,19 +3520,19 @@ pub fn execute_sync_shared(
             write_bulk_out(out, &v);
         }
     } else if cmd.eq_ignore_ascii_case(b"HINCRBY") {
-        let (Some(key), Some(field), Some(delta)) =
-            (args.next(), args.next(), args.next().and_then(parse_i64_slice))
-        else {
+        let (Some(key), Some(field), Some(delta)) = (
+            args.next(),
+            args.next(),
+            args.next().and_then(parse_i64_slice),
+        ) else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'hincrby' command\r\n");
             return SyncExecOutcome::Continue;
         };
         match cache.hincrby(key, field, delta) {
             Ok(v) => {
-                if aof.is_enabled() {
-                    let mut buf = [0u8; 24];
-                    let n = write_i64_to_buf(delta, &mut buf);
-                    aof.append_cmd(&[b"HINCRBY", key, field, &buf[..n]]);
-                }
+                let mut buf = [0u8; 24];
+                let n = write_i64_to_buf(delta, &mut buf);
+                log_write_cmd(aof, ctx, &[b"HINCRBY", key, field, &buf[..n]]);
                 write_int_out(out, v);
             }
             Err(e) => {
@@ -2887,9 +3556,7 @@ pub fn execute_sync_shared(
             match cache.sadd(key, m) {
                 Ok(true) => {
                     added += 1;
-                    if aof.is_enabled() {
-                        aof.append_cmd(&[b"SADD", key, m]);
-                    }
+                    log_write_cmd(aof, ctx, &[b"SADD", key, m]);
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -2916,9 +3583,7 @@ pub fn execute_sync_shared(
             match cache.srem(key, m) {
                 Ok(true) => {
                     removed += 1;
-                    if aof.is_enabled() {
-                        aof.append_cmd(&[b"SREM", key, m]);
-                    }
+                    log_write_cmd(aof, ctx, &[b"SREM", key, m]);
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -2987,41 +3652,38 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR wrong number of arguments for push command\r\n");
             return SyncExecOutcome::Continue;
         }
-        let mut len = 0usize;
-        for v in &vals {
-            len = if is_left {
-                cache.lpush(key, v)
-            } else {
-                cache.rpush(key, v)
-            };
+        match cache.push_checked(key, &vals, is_left) {
+            Ok(len) => {
+                let mut cmd_parts: Vec<&[u8]> = Vec::with_capacity(vals.len() + 2);
+                cmd_parts.push(if is_left { b"LPUSH" } else { b"RPUSH" });
+                cmd_parts.push(key);
+                cmd_parts.extend_from_slice(&vals);
+                log_write_cmd(aof, ctx, &cmd_parts);
+                write_int_out(out, len as i64);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
         }
-        if aof.is_enabled() {
-            let mut cmd_parts: Vec<&[u8]> = Vec::with_capacity(vals.len() + 2);
-            cmd_parts.push(if is_left { b"LPUSH" } else { b"RPUSH" });
-            cmd_parts.push(key);
-            cmd_parts.extend_from_slice(&vals);
-            aof.append_cmd(&cmd_parts);
-        }
-        write_int_out(out, len as i64);
     } else if cmd.eq_ignore_ascii_case(b"LPOP") || cmd.eq_ignore_ascii_case(b"RPOP") {
         let Some(key) = args.next() else {
             out.extend_from_slice(b"-ERR wrong number of arguments for pop command\r\n");
             return SyncExecOutcome::Continue;
         };
         let is_left = cmd.eq_ignore_ascii_case(b"LPOP");
-        let val = if is_left {
-            cache.lpop(key)
-        } else {
-            cache.rpop(key)
-        };
-        match val {
-            Some(v) => {
-                if aof.is_enabled() {
-                    aof.append_cmd(&[if is_left { b"LPOP" } else { b"RPOP" }, key]);
-                }
+        match cache.pop_checked(key, is_left) {
+            Ok(Some(v)) => {
+                log_write_cmd(aof, ctx, &[if is_left { b"LPOP" } else { b"RPOP" }, key]);
                 write_bulk_out(out, &v);
             }
-            None => out.extend_from_slice(RESP_NULL),
+            Ok(None) => out.extend_from_slice(RESP_NULL),
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
         }
     } else if cmd.eq_ignore_ascii_case(b"LLEN") {
         let Some(key) = args.next() else {
@@ -3064,20 +3726,29 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR syntax error\r\n");
             return SyncExecOutcome::Continue;
         }
-        let mut added = 0i64;
+        let mut parsed_items: Vec<(f64, &[u8])> = Vec::with_capacity(rest.len() / 2);
         for chunk in rest.as_chunks::<2>().0 {
-            let Some(score) = parse_f64_slice(chunk[0]) else {
+            let Some(score) = parse_f64_slice(chunk[0]).filter(|s| !s.is_nan()) else {
                 out.extend_from_slice(b"-ERR value is not a valid float\r\n");
                 return SyncExecOutcome::Continue;
             };
-            if cache.zadd(key, score, chunk[1]) {
-                added += 1;
+            parsed_items.push((score, chunk[1]));
+        }
+        match cache.zadd_checked(key, &parsed_items) {
+            Ok(added) => {
+                let mut cmd_parts: Vec<&[u8]> = Vec::with_capacity(rest.len() + 2);
+                cmd_parts.push(b"ZADD");
+                cmd_parts.push(key);
+                cmd_parts.extend_from_slice(&rest);
+                log_write_cmd(aof, ctx, &cmd_parts);
+                write_int_out(out, added as i64);
             }
-            if aof.is_enabled() {
-                aof.append_cmd(&[b"ZADD", key, chunk[0], chunk[1]]);
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
             }
         }
-        write_int_out(out, added);
     } else if cmd.eq_ignore_ascii_case(b"ZSCORE") {
         let (Some(key), Some(member)) = (args.next(), args.next()) else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'zscore' command\r\n");
@@ -3092,16 +3763,28 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR wrong number of arguments for 'zrem' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        let mut removed = 0i64;
-        for member in args {
-            if cache.zrem(key, member) {
-                removed += 1;
-                if aof.is_enabled() {
-                    aof.append_cmd(&[b"ZREM", key, member]);
+        let members: Vec<&[u8]> = args.collect();
+        if members.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zrem' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        match cache.zrem_checked(key, &members) {
+            Ok(removed) => {
+                if removed > 0 {
+                    let mut cmd_parts: Vec<&[u8]> = Vec::with_capacity(members.len() + 2);
+                    cmd_parts.push(b"ZREM");
+                    cmd_parts.push(key);
+                    cmd_parts.extend_from_slice(&members);
+                    log_write_cmd(aof, ctx, &cmd_parts);
                 }
+                write_int_out(out, removed as i64);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
             }
         }
-        write_int_out(out, removed);
     } else if cmd.eq_ignore_ascii_case(b"ZCARD") {
         let Some(key) = args.next() else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'zcard' command\r\n");
@@ -3145,7 +3828,9 @@ pub fn execute_sync_shared(
             args.next().and_then(parse_f64_slice),
             args.next().and_then(parse_f64_slice),
         ) else {
-            out.extend_from_slice(b"-ERR wrong number of arguments for 'zrangebyscore' command\r\n");
+            out.extend_from_slice(
+                b"-ERR wrong number of arguments for 'zrangebyscore' command\r\n",
+            );
             return SyncExecOutcome::Continue;
         };
         let with_scores = args
@@ -3176,18 +3861,22 @@ pub fn execute_sync_shared(
             None => out.extend_from_slice(RESP_NULL),
         }
     } else if cmd.eq_ignore_ascii_case(b"ZINCRBY") {
-        let (Some(key), Some(delta), Some(member)) =
-            (args.next(), args.next().and_then(parse_f64_slice), args.next())
-        else {
+        let (Some(key), Some(delta), Some(member)) = (
+            args.next(),
+            args.next().and_then(parse_f64_slice),
+            args.next(),
+        ) else {
             out.extend_from_slice(b"-ERR wrong number of arguments for 'zincrby' command\r\n");
             return SyncExecOutcome::Continue;
         };
+        if !delta.is_finite() {
+            out.extend_from_slice(b"-ERR value is not a valid float\r\n");
+            return SyncExecOutcome::Continue;
+        }
         match cache.zincrby(key, delta, member) {
             Ok(next) => {
-                if aof.is_enabled() {
-                    let ds = format_f64_score(delta);
-                    aof.append_cmd(&[b"ZINCRBY", key, ds.as_bytes(), member]);
-                }
+                let ds = format_f64_score(delta);
+                log_write_cmd(aof, ctx, &[b"ZINCRBY", key, ds.as_bytes(), member]);
                 write_bulk_out(out, format_f64_score(next).as_bytes());
             }
             Err(e) => {
@@ -3207,11 +3896,13 @@ pub fn execute_sync_shared(
         };
         match cache.setbit(key, offset as usize, u8::from(val != 0)) {
             Ok(prev) => {
-                if aof.is_enabled() {
-                    let off_s = offset.to_string();
-                    let v_s = if val != 0 { "1" } else { "0" };
-                    aof.append_cmd(&[b"SETBIT", key, off_s.as_bytes(), v_s.as_bytes()]);
-                }
+                let off_s = offset.to_string();
+                let v_s = if val != 0 { "1" } else { "0" };
+                log_write_cmd(
+                    aof,
+                    ctx,
+                    &[b"SETBIT", key, off_s.as_bytes(), v_s.as_bytes()],
+                );
                 write_int_out(out, prev as i64);
             }
             Err(e) => {
@@ -3266,14 +3957,12 @@ pub fn execute_sync_shared(
         match cache.xadd(key, id_req, fields) {
             Ok(generated_id) => {
                 let id_str = generated_id.format();
-                if aof.is_enabled() {
-                    let mut parts: Vec<&[u8]> = Vec::with_capacity(rest.len() + 3);
-                    parts.push(b"XADD");
-                    parts.push(key);
-                    parts.push(id_str.as_bytes());
-                    parts.extend_from_slice(&rest);
-                    aof.append_cmd(&parts);
-                }
+                let mut parts: Vec<&[u8]> = Vec::with_capacity(rest.len() + 3);
+                parts.push(b"XADD");
+                parts.push(key);
+                parts.push(id_str.as_bytes());
+                parts.extend_from_slice(&rest);
+                log_write_cmd(aof, ctx, &parts);
                 write_bulk_out(out, id_str.as_bytes());
             }
             Err(e) => {
@@ -3301,8 +3990,7 @@ pub fn execute_sync_shared(
         let end_id = if end == b"+" {
             crate::db::StreamId::new(u64::MAX, u64::MAX)
         } else {
-            crate::db::StreamId::parse(end)
-                .unwrap_or(crate::db::StreamId::new(u64::MAX, u64::MAX))
+            crate::db::StreamId::parse(end).unwrap_or(crate::db::StreamId::new(u64::MAX, u64::MAX))
         };
         let entries = cache.xrange(key, start_id, end_id, None);
         out.push(b'*');
@@ -3429,48 +4117,9 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR unsupported ACL subcommand\r\n");
         }
     } else if cmd.eq_ignore_ascii_case(b"CLUSTER") {
-        let sub = args.next().unwrap_or(b"");
-        let top = crate::cluster::get_topology();
-        if sub.eq_ignore_ascii_case(b"INFO") {
-            write_bulk_out(out, top.format_cluster_info().as_bytes());
-        } else if sub.eq_ignore_ascii_case(b"SLOTS") {
-            out.extend_from_slice(&top.format_cluster_slots_resp());
-        } else if sub.eq_ignore_ascii_case(b"NODES") {
-            let mut nodes_out = String::new();
-            for node in top.nodes.values() {
-                let is_me = node.id == top.my_id;
-                let ranges = node.slots.to_ranges();
-                nodes_out.push_str(&format!(
-                    "{} {}:{}@{} {} - {} {} {} {}",
-                    node.id,
-                    node.ip,
-                    node.port,
-                    node.bus_port,
-                    node.format_flags(is_me),
-                    node.ping_sent,
-                    node.pong_recv,
-                    node.config_epoch,
-                    node.link_state
-                ));
-                for (s, e) in ranges {
-                    if s == e {
-                        nodes_out.push_str(&format!(" {s}"));
-                    } else {
-                        nodes_out.push_str(&format!(" {s}-{e}"));
-                    }
-                }
-                nodes_out.push('\n');
-            }
-            write_bulk_out(out, nodes_out.as_bytes());
-        } else if sub.eq_ignore_ascii_case(b"KEYSLOT") {
-            if let Some(k) = args.next() {
-                write_int_out(out, crate::db::key_slot(k) as i64);
-            } else {
-                out.extend_from_slice(b"-ERR wrong number of arguments for 'cluster|keyslot'\r\n");
-            }
-        } else {
-            out.extend_from_slice(b"-ERR unknown cluster subcommand\r\n");
-        }
+        let cluster_args: Vec<&[u8]> = args.collect();
+        let resp = crate::cluster::execute_cluster_subcommand_shared(&cluster_args, cache);
+        out.extend_from_slice(&resp);
     } else if cmd.eq_ignore_ascii_case(b"SELECT") {
         let db = args.next().and_then(parse_i64_slice).unwrap_or(0);
         if db == 0 {
@@ -3492,7 +4141,7 @@ pub fn execute_sync_shared(
     } else if cmd.eq_ignore_ascii_case(b"COMMAND") {
         let sub = args.next().unwrap_or(b"");
         if sub.eq_ignore_ascii_case(b"COUNT") {
-            write_int_out(out, 78);
+            write_int_out(out, 84);
         } else {
             out.extend_from_slice(b"*0\r\n");
         }
@@ -3500,7 +4149,9 @@ pub fn execute_sync_shared(
         let sub = args.next().unwrap_or(b"");
         if sub.eq_ignore_ascii_case(b"USAGE") {
             let Some(key) = args.next() else {
-                out.extend_from_slice(b"-ERR wrong number of arguments for 'memory|usage' command\r\n");
+                out.extend_from_slice(
+                    b"-ERR wrong number of arguments for 'memory|usage' command\r\n",
+                );
                 return SyncExecOutcome::Continue;
             };
             match cache.key_memory_usage(key) {
@@ -3514,7 +4165,14 @@ pub fn execute_sync_shared(
         let snap_path = ctx
             .map(|c| c.config.snapshot_path.clone())
             .unwrap_or_else(|| "veldis.vdb".to_string());
-        match crate::snapshot::save_snapshot(cache, &snap_path) {
+        let save_res = match ctx {
+            Some(c) => {
+                crate::snapshot::save_snapshot_with_vectors(cache, &c.vector_engine, &snap_path)
+                    .map(|_| ())
+            }
+            None => crate::snapshot::save_snapshot(cache, &snap_path).map(|_| ()),
+        };
+        match save_res {
             Ok(_) => out.extend_from_slice(RESP_OK),
             Err(e) => {
                 let err = format!("-ERR SAVE failed: {e}\r\n");
@@ -3523,13 +4181,21 @@ pub fn execute_sync_shared(
         }
     } else if cmd.eq_ignore_ascii_case(b"BGSAVE") {
         let c = cache.clone();
+        let v = ctx.map(|cctx| cctx.vector_engine.clone());
         let snap_path = ctx
             .map(|cctx| cctx.config.snapshot_path.clone())
             .unwrap_or_else(|| "veldis.vdb".to_string());
         let _ = std::thread::Builder::new()
             .name("veldis-bgsave".to_string())
             .spawn(move || {
-                if let Err(e) = crate::snapshot::save_snapshot(&c, &snap_path) {
+                let res = match v {
+                    Some(ref vec_eng) => {
+                        crate::snapshot::save_snapshot_with_vectors(&c, vec_eng, &snap_path)
+                            .map(|_| ())
+                    }
+                    None => crate::snapshot::save_snapshot(&c, &snap_path).map(|_| ()),
+                };
+                if let Err(e) = res {
                     eprintln!("[BGSAVE] Snapshot error: {e}");
                 }
             });
@@ -3539,11 +4205,12 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR AOF is disabled (--appendonly no)\r\n");
         } else {
             let c = cache.clone();
+            let v = ctx.map(|cctx| cctx.vector_engine.clone());
             let a = aof.clone();
             let _ = std::thread::Builder::new()
                 .name("veldis-aof-rewrite".to_string())
                 .spawn(move || {
-                    if let Err(e) = a.rewrite_from_cache(&c) {
+                    if let Err(e) = a.rewrite_from_cache_with_vectors(&c, v.as_ref()) {
                         eprintln!("[BGREWRITEAOF] Rewrite error: {e}");
                     }
                 });
@@ -3664,8 +4331,11 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
             return SyncExecOutcome::Continue;
         };
-        let (Some(idx), Some(doc_id), Some(vec_raw)) = (args.next(), args.next(), args.next()) else {
-            out.extend_from_slice(b"-ERR usage: VADD <index> <doc_id> <v1,v2,...> [META <json>] [METRIC cosine|l2|ip]\r\n");
+        let (Some(idx), Some(doc_id), Some(vec_raw)) = (args.next(), args.next(), args.next())
+        else {
+            out.extend_from_slice(
+                b"-ERR usage: VADD <index> <doc_id> <v1,v2,...> [META <json>] [METRIC cosine|l2|ip] [M <n>] [EF <n>]\r\n",
+            );
             return SyncExecOutcome::Continue;
         };
         let vec = match crate::vector::SharedVectorEngine::parse_vector(vec_raw) {
@@ -3679,6 +4349,7 @@ pub fn execute_sync_shared(
         };
         let mut meta: Option<Vec<u8>> = None;
         let mut metric = crate::vector::VectorMetric::Cosine;
+        let mut params = crate::vector::HnswParams::default();
         while let Some(opt) = args.next() {
             if opt.eq_ignore_ascii_case(b"META") {
                 if let Some(m) = args.next() {
@@ -3687,11 +4358,68 @@ pub fn execute_sync_shared(
             } else if opt.eq_ignore_ascii_case(b"METRIC") {
                 if let Some(m) = args.next().and_then(crate::vector::VectorMetric::parse) {
                     metric = m;
+                } else {
+                    out.extend_from_slice(b"-ERR Invalid vector metric\r\n");
+                    return SyncExecOutcome::Continue;
                 }
+            } else if opt.eq_ignore_ascii_case(b"M") {
+                if let Some(mv) = args.next().and_then(parse_i64_slice) {
+                    if (4..=256).contains(&mv) {
+                        params.m = mv as usize;
+                    } else {
+                        out.extend_from_slice(b"-ERR HNSW M must be between 4 and 256\r\n");
+                        return SyncExecOutcome::Continue;
+                    }
+                } else {
+                    out.extend_from_slice(b"-ERR Invalid HNSW M value\r\n");
+                    return SyncExecOutcome::Continue;
+                }
+            } else if opt.eq_ignore_ascii_case(b"EF") {
+                if let Some(ev) = args.next().and_then(parse_i64_slice) {
+                    if (8..=4096).contains(&ev) {
+                        params.ef_construction = ev as usize;
+                        params.ef_search = ev as usize;
+                    } else {
+                        out.extend_from_slice(b"-ERR HNSW EF must be between 8 and 4096\r\n");
+                        return SyncExecOutcome::Continue;
+                    }
+                } else {
+                    out.extend_from_slice(b"-ERR Invalid HNSW EF value\r\n");
+                    return SyncExecOutcome::Continue;
+                }
+            } else {
+                out.extend_from_slice(b"-ERR syntax error in VADD options\r\n");
+                return SyncExecOutcome::Continue;
             }
         }
-        match cctx.vector_engine.add(idx, doc_id, vec, metric, meta) {
-            Ok(added) => write_int_out(out, i64::from(added)),
+        match cctx
+            .vector_engine
+            .add_with_params(idx, doc_id, vec, metric, params, meta.clone())
+        {
+            Ok(added) => {
+                let m_str = params.m.to_string();
+                let ef_str = params.ef_construction.to_string();
+                let metric_b = metric.as_str().as_bytes();
+                let mut cmd_parts: Vec<&[u8]> = Vec::with_capacity(12);
+                cmd_parts.extend_from_slice(&[
+                    b"VADD",
+                    idx,
+                    doc_id,
+                    vec_raw,
+                    b"METRIC",
+                    metric_b,
+                    b"M",
+                    m_str.as_bytes(),
+                    b"EF",
+                    ef_str.as_bytes(),
+                ]);
+                if let Some(ref m) = meta {
+                    cmd_parts.push(b"META");
+                    cmd_parts.push(m.as_slice());
+                }
+                log_write_cmd(aof, Some(cctx), &cmd_parts);
+                write_int_out(out, i64::from(added));
+            }
             Err(e) => {
                 out.push(b'-');
                 out.extend_from_slice(e.as_bytes());
@@ -3703,10 +4431,14 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
             return SyncExecOutcome::Continue;
         };
-        let (Some(idx), Some(k), Some(q_raw)) =
-            (args.next(), args.next().and_then(parse_u64_slice), args.next())
-        else {
-            out.extend_from_slice(b"-ERR usage: VSEARCH <index> <k> <v1,v2,...> [WITHSCORES] [WITHMETA]\r\n");
+        let (Some(idx), Some(k), Some(q_raw)) = (
+            args.next(),
+            args.next().and_then(parse_u64_slice),
+            args.next(),
+        ) else {
+            out.extend_from_slice(
+                b"-ERR usage: VSEARCH <index> <k> <v1,v2,...> [WITHSCORES] [WITHMETA]\r\n",
+            );
             return SyncExecOutcome::Continue;
         };
         let query = match crate::vector::SharedVectorEngine::parse_vector(q_raw) {
@@ -3761,7 +4493,25 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR wrong number of arguments for 'vdel' command\r\n");
             return SyncExecOutcome::Continue;
         };
-        write_int_out(out, i64::from(cctx.vector_engine.del(idx, doc_id)));
+        let deleted = cctx.vector_engine.del(idx, doc_id);
+        if deleted {
+            log_write_cmd(aof, Some(cctx), &[b"VDEL", idx, doc_id]);
+        }
+        write_int_out(out, i64::from(deleted));
+    } else if cmd.eq_ignore_ascii_case(b"VDROP") {
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let Some(idx) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'vdrop' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let dropped = cctx.vector_engine.drop_index(idx);
+        if dropped {
+            log_write_cmd(aof, Some(cctx), &[b"VDROP", idx]);
+        }
+        write_int_out(out, i64::from(dropped));
     } else if cmd.eq_ignore_ascii_case(b"VLEN") {
         let Some(cctx) = ctx else {
             out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
@@ -3791,6 +4541,30 @@ pub fn execute_sync_shared(
                 write_bulk_out(out, metric.as_bytes());
             }
             None => out.extend_from_slice(RESP_NULL),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"REPLICAOF") || cmd.eq_ignore_ascii_case(b"SLAVEOF") {
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR REPLICAOF requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let (Some(arg1), Some(arg2)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'replicaof' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        if arg1.eq_ignore_ascii_case(b"NO") && arg2.eq_ignore_ascii_case(b"ONE") {
+            cctx.repl_hub.promote_to_master();
+            out.extend_from_slice(RESP_OK);
+        } else {
+            let Ok(host) = std::str::from_utf8(arg1) else {
+                out.extend_from_slice(b"-ERR invalid host\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            let Some(port) = parse_u64_slice(arg2).filter(|&p| p > 0 && p <= 65535) else {
+                out.extend_from_slice(b"-ERR invalid port\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            cctx.repl_hub.set_replica_of(host.to_string(), port as u16);
+            out.extend_from_slice(RESP_OK);
         }
     } else if cmd.eq_ignore_ascii_case(b"CONFIG") {
         let sub = args.next().unwrap_or(b"");
@@ -3847,7 +4621,11 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-ERR unknown CONFIG subcommand\r\n");
         }
     } else if cmd.eq_ignore_ascii_case(b"ROLE") {
-        out.extend_from_slice(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n");
+        if let Some(cctx) = ctx {
+            out.extend_from_slice(&cctx.repl_hub.generate_role_resp());
+        } else {
+            out.extend_from_slice(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n");
+        }
     } else if cmd.eq_ignore_ascii_case(b"INFO") {
         let total_ops = GLOBAL_TOTAL_OPS.load(std::sync::atomic::Ordering::Relaxed);
         let active_conns = GLOBAL_ACTIVE_CONNS.load(std::sync::atomic::Ordering::Relaxed);
@@ -3856,16 +4634,35 @@ pub fn execute_sync_shared(
         let keys = cache.len();
         let evictions = cache.evictions_count();
         let expired = cache.expired_count();
+        let hits = cache.hits_count();
+        let misses = cache.misses_count();
         let uptime = ctx.map(|c| c.start_time.elapsed().as_secs()).unwrap_or(0);
         let port = ctx.map(|c| c.client_port).unwrap_or(DEFAULT_PORT);
         let io_api = ctx.map(|c| c.config.io_engine.as_str()).unwrap_or("epoll");
         let lua_scripts = ctx.map(|c| c.lua_registry.count()).unwrap_or(0);
         let vector_indexes = ctx.map(|c| c.vector_engine.index_count()).unwrap_or(0);
         let total_vectors = ctx.map(|c| c.vector_engine.total_vectors()).unwrap_or(0);
+        let vector_mem = ctx
+            .map(|c| c.vector_engine.estimated_memory_bytes())
+            .unwrap_or(0);
         let aof_enabled = u8::from(aof.is_enabled());
         let aof_size = aof.total_bytes_written();
+        let aof_err = aof.append_errors();
+        let aof_us = aof.last_write_micros();
+        let repl_section = ctx
+            .map(|c| c.repl_hub.generate_info_replication())
+            .unwrap_or_else(|| {
+                "# Replication\r\nrole:master\r\nconnected_slaves:0\r\n".to_string()
+            });
         let info = format!(
-            "# Server\r\nveldis_version:2.0.0\r\nmultiplexing_api:{io_api}\r\nprocess_id:{}\r\ntcp_port:{port}\r\nuptime_in_seconds:{uptime}\r\n\r\n# Clients\r\nconnected_clients:{active_conns}\r\n\r\n# Memory\r\nused_memory:{used_mem}\r\nmaxmemory:{max_mem}\r\nmem_allocator:mimalloc\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_current_size:{aof_size}\r\n\r\n# Stats\r\ntotal_commands_processed:{total_ops}\r\nevicted_keys:{evictions}\r\nexpired_keys:{expired}\r\n\r\n# Scripting & Vector\r\nlua_scripts:{lua_scripts}\r\nvector_indexes:{vector_indexes}\r\ntotal_vectors:{total_vectors}\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n",
+            "# Server\r\nveldis_version:2.1.0\r\nmultiplexing_api:{io_api}\r\nprocess_id:{}\r\ntcp_port:{port}\r\nuptime_in_seconds:{uptime}\r\n\r\n\
+             # Clients\r\nconnected_clients:{active_conns}\r\n\r\n\
+             # Memory\r\nused_memory:{used_mem}\r\nmaxmemory:{max_mem}\r\nmem_allocator:mimalloc\r\n\r\n\
+             # Persistence\r\naof_enabled:{aof_enabled}\r\naof_current_size:{aof_size}\r\naof_write_errors:{aof_err}\r\naof_last_write_micros:{aof_us}\r\n\r\n\
+             # Stats\r\ntotal_commands_processed:{total_ops}\r\nkeyspace_hits:{hits}\r\nkeyspace_misses:{misses}\r\nevicted_keys:{evictions}\r\nexpired_keys:{expired}\r\n\r\n\
+             # Scripting & Vector\r\nlua_scripts:{lua_scripts}\r\nvector_indexes:{vector_indexes}\r\ntotal_vectors:{total_vectors}\r\nvector_memory_bytes:{vector_mem}\r\n\r\n\
+             {repl_section}\r\n\
+             # Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n",
             std::process::id(),
         );
         write_bulk_out(out, info.as_bytes());
@@ -3935,7 +4732,10 @@ pub fn execute_resp_line_for_studio(
         &mut out,
     ) {
         SyncExecOutcome::FallbackAsync => {
-            return Ok("(info) Pub/Sub and Replication streaming commands run over RESP TCP port.".to_string());
+            return Ok(
+                "(info) Pub/Sub and Replication streaming commands run over RESP TCP port."
+                    .to_string(),
+            );
         }
         SyncExecOutcome::Continue | SyncExecOutcome::Quit => {}
     }
@@ -3947,9 +4747,8 @@ pub fn execute_resp_line_for_studio(
 }
 
 fn format_resp_bytes_for_display(bytes: &[u8]) -> Result<String, String> {
-    let (frame, _) = parser::parse(bytes).map_err(|_| {
-        String::from_utf8_lossy(bytes).trim_end().to_string()
-    })?;
+    let (frame, _) =
+        parser::parse(bytes).map_err(|_| String::from_utf8_lossy(bytes).trim_end().to_string())?;
     Ok(format_resp_frame_pretty(&frame, 0))
 }
 
@@ -3977,7 +4776,11 @@ fn format_resp_frame_pretty(frame: &RespFrame<'_>, indent: usize) -> String {
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
-                    format!("{pad}{}) {}", i + 1, format_resp_frame_pretty(item, indent + 3))
+                    format!(
+                        "{pad}{}) {}",
+                        i + 1,
+                        format_resp_frame_pretty(item, indent + 3)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -4101,7 +4904,9 @@ mod linux {
                 // Drain any already queued messages first
                 while let Some(msg) = rx.try_recv() {
                     let mut writer = BatchWriter::new(&mut stream);
-                    writer.write_pubsub_message(&msg.channel, &msg.payload).await?;
+                    writer
+                        .write_pubsub_message(&msg.channel, &msg.payload)
+                        .await?;
                     writer.flush_all().await?;
                 }
 
@@ -4115,9 +4920,13 @@ mod linux {
                     ConnEvent::Socket(res) => res?,
                     ConnEvent::Message(Some(msg)) => {
                         let mut writer = BatchWriter::new(&mut stream);
-                        writer.write_pubsub_message(&msg.channel, &msg.payload).await?;
+                        writer
+                            .write_pubsub_message(&msg.channel, &msg.payload)
+                            .await?;
                         while let Some(extra_msg) = rx.try_recv() {
-                            writer.write_pubsub_message(&extra_msg.channel, &extra_msg.payload).await?;
+                            writer
+                                .write_pubsub_message(&extra_msg.channel, &extra_msg.payload)
+                                .await?;
                         }
                         writer.flush_all().await?;
                         continue;
@@ -4180,7 +4989,10 @@ mod linux {
                         batch_writer.flush_all().await?;
                         pubsub_hub.unsubscribe_all(client_id);
                         repl_hub.unregister_replica(client_id);
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        ));
                     }
                 }
             }
@@ -4246,8 +5058,16 @@ mod linux {
 
         // Core 0 hosts the asynchronous cluster bus on (client_port + 10000)
         if core_id == 0 {
-            if let Ok(client_port) = bind_addr.split(':').next_back().unwrap_or("6379").parse::<u16>() {
-                let bus_addr = format!("0.0.0.0:{}", client_port + crate::cluster::CLUSTER_BUS_PORT_OFFSET);
+            if let Ok(client_port) = bind_addr
+                .split(':')
+                .next_back()
+                .unwrap_or("6379")
+                .parse::<u16>()
+            {
+                let bus_addr = format!(
+                    "0.0.0.0:{}",
+                    client_port + crate::cluster::CLUSTER_BUS_PORT_OFFSET
+                );
                 glommio::spawn_local(async move {
                     if let Ok(bus_listener) = TcpListener::bind(&bus_addr) {
                         println!("[Core 0] Cluster bus online at {bus_addr} via io_uring");
@@ -4255,14 +5075,17 @@ mod linux {
                             match bus_listener.accept().await {
                                 Ok(stream) => {
                                     glommio::spawn_local(async move {
-                                        let _ = crate::cluster::handle_cluster_bus_stream(stream).await;
-                                    }).detach();
+                                        let _ =
+                                            crate::cluster::handle_cluster_bus_stream(stream).await;
+                                    })
+                                    .detach();
                                 }
                                 Err(_) => break,
                             }
                         }
                     }
-                }).detach();
+                })
+                .detach();
             }
         }
         let mut next_client_id: u64 = 1;
@@ -4308,7 +5131,9 @@ mod linux {
                             local_acl,
                             None,
                             client_id,
-                        ).await {
+                        )
+                        .await
+                        {
                             eprintln!("[Core {core_id}] Client connection error: {e}");
                         }
                     })
@@ -4624,7 +5449,9 @@ mod linux {
                         } else if cmd.eq_ignore_ascii_case(b"PUBLISH") {
                             let (Some(ch), Some(msg)) = (args.next(), args.next()) else {
                                 let _ = stream
-                                    .write_all(b"-ERR wrong number of arguments for 'publish' command\r\n")
+                                    .write_all(
+                                        b"-ERR wrong number of arguments for 'publish' command\r\n",
+                                    )
                                     .await;
                                 continue;
                             };
@@ -4754,12 +5581,7 @@ mod linux {
 
                     glommio::spawn_local(async move {
                         let _ = handle_connection_shared(
-                            stream,
-                            conn_ctx,
-                            conn_hub,
-                            conn_repl,
-                            core_id,
-                            client_id,
+                            stream, conn_ctx, conn_hub, conn_repl, core_id, client_id,
                         )
                         .await;
                     })
@@ -4797,8 +5619,9 @@ mod linux {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
 
-        let mut builder = LocalExecutorPoolBuilder::new(PoolPlacement::MaxSpread(nr_cpus, online_cpus))
-            .ring_depth(1024);
+        let mut builder =
+            LocalExecutorPoolBuilder::new(PoolPlacement::MaxSpread(nr_cpus, online_cpus))
+                .ring_depth(1024);
         if spin_us > 0 {
             builder = builder.spin_before_park(std::time::Duration::from_micros(spin_us));
         }
@@ -4969,14 +5792,15 @@ mod linux {
         client_id: u64,
     ) -> std::io::Result<()> {
         use std::io::{Read, Write};
-        let mut conn = ServerConnection::new(tls_cfg)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut conn =
+            ServerConnection::new(tls_cfg).map_err(|e| std::io::Error::other(e.to_string()))?;
         let mut fd_io = RawFdIo(raw_fd);
 
         // Complete TLS handshake
         while conn.is_handshaking() {
             if conn.wants_write() {
-                let res = stream.try_io(tokio::io::Interest::WRITABLE, || conn.write_tls(&mut fd_io));
+                let res =
+                    stream.try_io(tokio::io::Interest::WRITABLE, || conn.write_tls(&mut fd_io));
                 match res {
                     Ok(0) => return Ok(()),
                     Ok(_) => continue,
@@ -4988,7 +5812,8 @@ mod linux {
                 }
             }
             if conn.wants_read() {
-                let res = stream.try_io(tokio::io::Interest::READABLE, || conn.read_tls(&mut fd_io));
+                let res =
+                    stream.try_io(tokio::io::Interest::READABLE, || conn.read_tls(&mut fd_io));
                 match res {
                     Ok(0) => return Ok(()),
                     Ok(_) => {
@@ -5100,10 +5925,26 @@ mod linux {
                                 if let Some(cmd) = a.next() {
                                     if cmd.eq_ignore_ascii_case(b"SUBSCRIBE") {
                                         for ch in a {
-                                            let cnt = pubsub.subscribe(ch, client_id, &ps_tx, &mut active_subs);
-                                            write_buf.extend_from_slice(b"*3\r\n$9\r\nsubscribe\r\n");
+                                            let cnt = pubsub.subscribe(
+                                                ch,
+                                                client_id,
+                                                &ps_tx,
+                                                &mut active_subs,
+                                            );
+                                            write_buf
+                                                .extend_from_slice(b"*3\r\n$9\r\nsubscribe\r\n");
                                             write_bulk_out(&mut write_buf, ch);
                                             write_int_out(&mut write_buf, cnt as i64);
+                                        }
+                                    } else if cmd.eq_ignore_ascii_case(b"UNSUBSCRIBE") {
+                                        let chs: Vec<&[u8]> = a.collect();
+                                        for ch in chs {
+                                            let rem =
+                                                pubsub.unsubscribe(ch, client_id, &mut active_subs);
+                                            write_buf
+                                                .extend_from_slice(b"*3\r\n$11\r\nunsubscribe\r\n");
+                                            write_bulk_out(&mut write_buf, ch);
+                                            write_int_out(&mut write_buf, rem as i64);
                                         }
                                     } else if cmd.eq_ignore_ascii_case(b"PUBLISH") {
                                         if let (Some(ch), Some(msg)) = (a.next(), a.next()) {
@@ -5132,9 +5973,13 @@ mod linux {
             }
 
             if !write_buf.is_empty() {
+                GLOBAL_NET_TX_BYTES
+                    .fetch_add(write_buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 conn.writer().write_all(&write_buf)?;
                 while conn.wants_write() {
-                    match stream.try_io(tokio::io::Interest::WRITABLE, || conn.write_tls(&mut fd_io)) {
+                    match stream
+                        .try_io(tokio::io::Interest::WRITABLE, || conn.write_tls(&mut fd_io))
+                    {
                         Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             stream.writable().await?;
@@ -5179,6 +6024,11 @@ mod linux {
             return Ok(());
         }
 
+        let peer_ip = stream
+            .peer_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+
         let _ = stream.set_nodelay(true);
         let raw_fd = {
             use std::os::unix::io::AsRawFd;
@@ -5210,9 +6060,10 @@ mod linux {
         let mut pending_core_ops: u64 = 0;
         let mut batch_seq: u64 = 0;
 
-        let (ps_tx, mut ps_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Vec<u8>)>();
+        let (ps_tx, mut ps_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Vec<u8>)>();
         let mut active_subs = std::collections::HashSet::new();
+        let (repl_tx, mut repl_rx) = tokio::sync::mpsc::unbounded_channel::<Arc<[u8]>>();
+        let mut is_replica_conn = false;
 
         loop {
             if read_pos == read_buf.len() {
@@ -5228,15 +6079,25 @@ mod linux {
                 read_buf.resize(next_cap, 0);
             }
 
-            let bytes_read = if !active_subs.is_empty() {
+            let bytes_read = if !active_subs.is_empty() || is_replica_conn {
                 tokio::select! {
-                    msg = ps_rx.recv() => {
+                    msg = ps_rx.recv(), if !active_subs.is_empty() => {
                         if let Some((ch, pl)) = msg {
                             write_buf.clear();
                             write_buf.extend_from_slice(b"*3\r\n$7\r\nmessage\r\n");
                             write_bulk_out(&mut write_buf, &ch);
                             write_bulk_out(&mut write_buf, &pl);
+                            GLOBAL_NET_TX_BYTES.fetch_add(write_buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
                             if flush_tokio_plain(&stream, &write_buf).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    chunk = repl_rx.recv(), if is_replica_conn => {
+                        if let Some(data) = chunk {
+                            GLOBAL_NET_TX_BYTES.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            if flush_tokio_plain(&stream, &data).await.is_err() {
                                 break;
                             }
                         }
@@ -5273,6 +6134,7 @@ mod linux {
                 }
             };
 
+            GLOBAL_NET_RX_BYTES.fetch_add(bytes_read as u64, std::sync::atomic::Ordering::Relaxed);
             read_pos += bytes_read;
             batch_seq = batch_seq.wrapping_add(1);
             let batch_start = if (batch_seq & 15) == 1 {
@@ -5317,15 +6179,18 @@ mod linux {
                                                 &ps_tx,
                                                 &mut active_subs,
                                             );
-                                            write_buf.extend_from_slice(b"*3\r\n$9\r\nsubscribe\r\n");
+                                            write_buf
+                                                .extend_from_slice(b"*3\r\n$9\r\nsubscribe\r\n");
                                             write_bulk_out(&mut write_buf, ch);
                                             write_int_out(&mut write_buf, cnt as i64);
                                         }
                                     } else if cmd.eq_ignore_ascii_case(b"UNSUBSCRIBE") {
                                         let chs: Vec<&[u8]> = a.collect();
                                         for ch in chs {
-                                            let rem = pubsub.unsubscribe(ch, client_id, &mut active_subs);
-                                            write_buf.extend_from_slice(b"*3\r\n$11\r\nunsubscribe\r\n");
+                                            let rem =
+                                                pubsub.unsubscribe(ch, client_id, &mut active_subs);
+                                            write_buf
+                                                .extend_from_slice(b"*3\r\n$11\r\nunsubscribe\r\n");
                                             write_bulk_out(&mut write_buf, ch);
                                             write_int_out(&mut write_buf, rem as i64);
                                         }
@@ -5337,6 +6202,93 @@ mod linux {
                                             write_buf.extend_from_slice(
                                                 b"-ERR wrong number of arguments for 'publish' command\r\n",
                                             );
+                                        }
+                                    } else if cmd.eq_ignore_ascii_case(b"REPLCONF") {
+                                        if !is_replica_conn {
+                                            is_replica_conn = true;
+                                            ctx.repl_hub.register_replica(
+                                                client_id,
+                                                peer_ip.clone(),
+                                                repl_tx.clone(),
+                                            );
+                                        }
+                                        let sub = a.next().unwrap_or(b"");
+                                        if sub.eq_ignore_ascii_case(b"listening-port") {
+                                            if let Some(p) = a.next().and_then(parse_i64_slice) {
+                                                ctx.repl_hub.set_replica_listening_port(
+                                                    client_id, p as u16,
+                                                );
+                                            }
+                                            write_buf.extend_from_slice(RESP_OK);
+                                        } else if sub.eq_ignore_ascii_case(b"capa") {
+                                            ctx.repl_hub.set_replica_psync2(client_id);
+                                            write_buf.extend_from_slice(RESP_OK);
+                                        } else if sub.eq_ignore_ascii_case(b"ACK") {
+                                            if let Some(off) = a.next().and_then(parse_i64_slice) {
+                                                ctx.repl_hub.update_replica_ack(client_id, off);
+                                            }
+                                        } else if sub.eq_ignore_ascii_case(b"GETACK") {
+                                            let off_s =
+                                                ctx.repl_hub.master_repl_offset().to_string();
+                                            write_buf.extend_from_slice(
+                                                b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n",
+                                            );
+                                            write_bulk_out(&mut write_buf, off_s.as_bytes());
+                                        } else {
+                                            write_buf.extend_from_slice(RESP_OK);
+                                        }
+                                    } else if cmd.eq_ignore_ascii_case(b"PSYNC")
+                                        || cmd.eq_ignore_ascii_case(b"SYNC")
+                                    {
+                                        if !is_replica_conn {
+                                            is_replica_conn = true;
+                                            ctx.repl_hub.register_replica(
+                                                client_id,
+                                                peer_ip.clone(),
+                                                repl_tx.clone(),
+                                            );
+                                        }
+                                        let res = if cmd.eq_ignore_ascii_case(b"PSYNC") {
+                                            let rid = a.next().unwrap_or(b"?");
+                                            let off =
+                                                a.next().and_then(parse_i64_slice).unwrap_or(-1);
+                                            ctx.repl_hub.handle_psync(
+                                                client_id,
+                                                rid,
+                                                off,
+                                                &ctx.cache,
+                                                Some(&ctx.vector_engine),
+                                            )
+                                        } else {
+                                            ctx.repl_hub.handle_sync(
+                                                client_id,
+                                                &ctx.cache,
+                                                Some(&ctx.vector_engine),
+                                            )
+                                        };
+                                        match res {
+                                            PsyncResult::Continue {
+                                                replid,
+                                                backlog_bytes,
+                                            } => {
+                                                write_buf.extend_from_slice(
+                                                    format!("+CONTINUE {replid}\r\n").as_bytes(),
+                                                );
+                                                if !backlog_bytes.is_empty() {
+                                                    write_buf.extend_from_slice(&backlog_bytes);
+                                                }
+                                            }
+                                            PsyncResult::FullResync {
+                                                replid,
+                                                offset,
+                                                snapshot_payload,
+                                            } => {
+                                                write_buf.extend_from_slice(
+                                                    format!("+FULLRESYNC {replid} {offset}\r\n")
+                                                        .as_bytes(),
+                                                );
+                                                write_bulk_out(&mut write_buf, &snapshot_payload);
+                                            }
                                         }
                                     } else {
                                         write_buf.extend_from_slice(
@@ -5364,8 +6316,12 @@ mod linux {
                 read_pos = 0;
             }
 
-            if !write_buf.is_empty() && flush_tokio_plain(&stream, &write_buf).await.is_err() {
-                break;
+            if !write_buf.is_empty() {
+                GLOBAL_NET_TX_BYTES
+                    .fetch_add(write_buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                if flush_tokio_plain(&stream, &write_buf).await.is_err() {
+                    break;
+                }
             }
 
             if commands_in_batch > 0 {
@@ -5385,7 +6341,8 @@ mod linux {
                     pending_global_ops = 0;
                 }
                 if let Some(t0) = batch_start {
-                    let per_cmd_us = (t0.elapsed().as_micros().max(1) as u64 / commands_in_batch).max(1);
+                    let per_cmd_us =
+                        (t0.elapsed().as_micros().max(1) as u64 / commands_in_batch).max(1);
                     ctx.latency.record_micros(per_cmd_us);
                 }
             }
@@ -5406,6 +6363,9 @@ mod linux {
             GLOBAL_TOTAL_OPS.fetch_add(pending_global_ops, std::sync::atomic::Ordering::Relaxed);
         }
         pubsub.unsubscribe_all(client_id, &mut active_subs);
+        if is_replica_conn {
+            ctx.repl_hub.unregister_replica(client_id);
+        }
         Ok(())
     }
 
@@ -5437,6 +6397,13 @@ mod linux {
 
         rt.block_on(async move {
             let pubsub = SharedPubSubHub::default();
+
+            crate::replication::spawn_replica_sync_loop(
+                ctx.repl_hub.clone(),
+                ctx.cache.clone(),
+                Arc::new(ctx.aof.clone()),
+                Arc::new(ctx.vector_engine.clone()),
+            );
 
             let ttl_cache = ctx.cache.clone();
             tokio::spawn(async move {
@@ -5569,7 +6536,7 @@ mod tests {
     #[test]
     fn test_network_constants() {
         assert_eq!(DEFAULT_PORT, 6379);
-        assert_eq!(DEFAULT_BIND_ADDR, "0.0.0.0:6379");
+        assert_eq!(DEFAULT_BIND_ADDR, "127.0.0.1:6379");
         assert_eq!(STACK_BUFFER_SIZE, 16384);
         assert_eq!(OUTPUT_BUFFER_SIZE, 16384);
         assert_eq!(RESP_OK, b"+OK\r\n");
@@ -5696,8 +6663,14 @@ mod tests {
             let mut writer = BatchWriter::new(&mut out);
 
             writer.write_pubsub_subscribe(b"sports", 1).await.unwrap();
-            writer.write_pubsub_unsubscribe(Some(b"sports"), 0).await.unwrap();
-            writer.write_pubsub_message(b"sports", b"goal!").await.unwrap();
+            writer
+                .write_pubsub_unsubscribe(Some(b"sports"), 0)
+                .await
+                .unwrap();
+            writer
+                .write_pubsub_message(b"sports", b"goal!")
+                .await
+                .unwrap();
             writer.flush_all().await.unwrap();
 
             let bytes = out.into_inner();
@@ -5719,7 +6692,9 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut writer1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(b"SUBSCRIBE channel_a channel_b\r\n").unwrap();
-            execute_command_full(f1, &cache, &hub, 100, &tx1, &mut writer1).await.unwrap();
+            execute_command_full(f1, &cache, &hub, 100, &tx1, &mut writer1)
+                .await
+                .unwrap();
             writer1.flush_all().await.unwrap();
 
             let expected_sub = b"*3\r\n$9\r\nsubscribe\r\n$9\r\nchannel_a\r\n:1\r\n\
@@ -5731,7 +6706,9 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut writer2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(b"PUBLISH channel_a hello_world\r\n").unwrap();
-            execute_command_full(f2, &cache, &hub, 200, &tx2, &mut writer2).await.unwrap();
+            execute_command_full(f2, &cache, &hub, 200, &tx2, &mut writer2)
+                .await
+                .unwrap();
             writer2.flush_all().await.unwrap();
 
             // Client 2 receives integer response: 1 subscriber reached
@@ -5756,11 +6733,15 @@ mod tests {
 
             // SUBSCRIBE
             let (f1, _) = parser::parse(b"SUBSCRIBE ch1\r\n").unwrap();
-            execute_command_full(f1, &cache, &hub, 1, &tx, &mut writer).await.unwrap();
+            execute_command_full(f1, &cache, &hub, 1, &tx, &mut writer)
+                .await
+                .unwrap();
 
             // UNSUBSCRIBE ch1
             let (f2, _) = parser::parse(b"UNSUBSCRIBE ch1\r\n").unwrap();
-            execute_command_full(f2, &cache, &hub, 1, &tx, &mut writer).await.unwrap();
+            execute_command_full(f2, &cache, &hub, 1, &tx, &mut writer)
+                .await
+                .unwrap();
             writer.flush_all().await.unwrap();
 
             let expected = b"*3\r\n$9\r\nsubscribe\r\n$3\r\nch1\r\n:1\r\n\
@@ -5783,7 +6764,9 @@ mod tests {
 
             // Execute SET
             let (f1, _) = parser::parse(b"SET persistent_key val123\r\n").unwrap();
-            execute_command_with_aof(f1, &cache, &hub, &aof, 1, &tx, &mut writer).await.unwrap();
+            execute_command_with_aof(f1, &cache, &hub, &aof, 1, &tx, &mut writer)
+                .await
+                .unwrap();
             writer.flush_all().await.unwrap();
 
             assert_eq!(out.into_inner(), b"+OK\r\n");
@@ -5794,7 +6777,10 @@ mod tests {
             let mut buf = AlignedBuffer::new(DEFAULT_AOF_BUFFER_CAPACITY);
             let count = aof.drain_to_aligned_buffer(&mut buf);
             assert_eq!(count, 1);
-            assert_eq!(buf.len(), b"*3\r\n$3\r\nSET\r\n$14\r\npersistent_key\r\n$6\r\nval123\r\n".len());
+            assert_eq!(
+                buf.len(),
+                b"*3\r\n$3\r\nSET\r\n$14\r\npersistent_key\r\n$6\r\nval123\r\n".len()
+            );
         });
     }
 
@@ -5818,9 +6804,22 @@ mod tests {
 
             // 1. Replica sends PSYNC ? -1 -> must trigger FULLRESYNC
             let (f1, _) = parser::parse(b"PSYNC ? -1\r\n").unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer)
-                .await
-                .unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut writer,
+            )
+            .await
+            .unwrap();
             writer.flush_all().await.unwrap();
 
             let resp1 = String::from_utf8_lossy(&out.into_inner()).into_owned();
@@ -5835,15 +6834,31 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut writer2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(b"SET live_user bob\r\n").unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut writer2)
-                .await
-                .unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut writer2,
+            )
+            .await
+            .unwrap();
             writer2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b"+OK\r\n");
 
             // Verify replica channel received the live broadcast chunk
             let chunk = repl_rx.try_recv().expect("replica received live stream");
-            assert_eq!(chunk.as_ref(), b"*3\r\n$3\r\nSET\r\n$9\r\nlive_user\r\n$3\r\nbob\r\n");
+            assert_eq!(
+                chunk.as_ref(),
+                b"*3\r\n$3\r\nSET\r\n$9\r\nlive_user\r\n$3\r\nbob\r\n"
+            );
 
             // 3. New replica connects and requests Partial Resync at offset 0
             let (repl_tx2, _repl_rx2) = replication::replica_channel(16);
@@ -5856,9 +6871,22 @@ mod tests {
             let replid = repl_hub.master_replid_str();
             let psync_cmd = format!("PSYNC {} 0\r\n", replid);
             let (f3, _) = parser::parse(psync_cmd.as_bytes()).unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl2, &mut txn_state2, client_id2, &tx, &repl_tx2, &mut writer3)
-                .await
-                .unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl2,
+                &mut txn_state2,
+                client_id2,
+                &tx,
+                &repl_tx2,
+                &mut writer3,
+            )
+            .await
+            .unwrap();
             writer3.flush_all().await.unwrap();
 
             let resp3 = String::from_utf8_lossy(&out3.into_inner()).into_owned();
@@ -5886,23 +6914,98 @@ mod tests {
 
             // REPLCONF listening-port 6388
             let (f1, _) = parser::parse(b"REPLCONF listening-port 6388\r\n").unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut writer,
+            )
+            .await
+            .unwrap();
 
             // REPLCONF capa psync2
             let (f2, _) = parser::parse(b"REPLCONF capa psync2\r\n").unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut writer,
+            )
+            .await
+            .unwrap();
 
             // REPLCONF ACK 1234
             let (f3, _) = parser::parse(b"REPLCONF ACK 1234\r\n").unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer).await.unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut writer,
+            )
+            .await
+            .unwrap();
 
             // ROLE command
             let (f4, _) = parser::parse(b"ROLE\r\n").unwrap();
-            execute_command_with_repl(f4, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer).await.unwrap();
+            execute_command_with_repl(
+                f4,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut writer,
+            )
+            .await
+            .unwrap();
 
             // INFO replication
             let (f5, _) = parser::parse(b"INFO replication\r\n").unwrap();
-            execute_command_with_repl(f5, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer).await.unwrap();
+            execute_command_with_repl(
+                f5,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut writer,
+            )
+            .await
+            .unwrap();
 
             writer.flush_all().await.unwrap();
 
@@ -5935,7 +7038,22 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut w1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(b"GET account:123\r\n").unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w1).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w1,
+            )
+            .await
+            .unwrap();
             w1.flush_all().await.unwrap();
             assert_eq!(out1.into_inner(), b"-NOAUTH Authentication required.\r\n");
 
@@ -5943,7 +7061,22 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(b"PING\r\n").unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w2).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w2,
+            )
+            .await
+            .unwrap();
             w2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b"+PONG\r\n");
 
@@ -5951,7 +7084,22 @@ mod tests {
             let mut out3 = Cursor::new(Vec::new());
             let mut w3 = BatchWriter::new(&mut out3);
             let (f3, _) = parser::parse(b"AUTH fintech_auditor wrong_password\r\n").unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w3).await.unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w3,
+            )
+            .await
+            .unwrap();
             w3.flush_all().await.unwrap();
             assert!(out3.into_inner().starts_with(b"-WRONGPASS"));
 
@@ -5959,7 +7107,22 @@ mod tests {
             let mut out4 = Cursor::new(Vec::new());
             let mut w4 = BatchWriter::new(&mut out4);
             let (f4, _) = parser::parse(b"AUTH fintech_auditor TestAuditor#2026\r\n").unwrap();
-            execute_command_with_repl(f4, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w4).await.unwrap();
+            execute_command_with_repl(
+                f4,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w4,
+            )
+            .await
+            .unwrap();
             w4.flush_all().await.unwrap();
             assert_eq!(out4.into_inner(), b"+OK\r\n");
             assert_eq!(conn_acl.username, "fintech_auditor");
@@ -5968,7 +7131,22 @@ mod tests {
             let mut out5 = Cursor::new(Vec::new());
             let mut w5 = BatchWriter::new(&mut out5);
             let (f5, _) = parser::parse(b"ACL WHOAMI\r\n").unwrap();
-            execute_command_with_repl(f5, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w5).await.unwrap();
+            execute_command_with_repl(
+                f5,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w5,
+            )
+            .await
+            .unwrap();
             w5.flush_all().await.unwrap();
             assert_eq!(out5.into_inner(), b"$15\r\nfintech_auditor\r\n");
 
@@ -5976,15 +7154,48 @@ mod tests {
             let mut out6 = Cursor::new(Vec::new());
             let mut w6 = BatchWriter::new(&mut out6);
             let (f6, _) = parser::parse(b"SET balance 1000000\r\n").unwrap();
-            execute_command_with_repl(f6, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w6).await.unwrap();
+            execute_command_with_repl(
+                f6,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w6,
+            )
+            .await
+            .unwrap();
             w6.flush_all().await.unwrap();
-            assert_eq!(out6.into_inner(), b"-NOPERM this user has no permissions to run the command\r\n");
+            assert_eq!(
+                out6.into_inner(),
+                b"-NOPERM this user has no permissions to run the command\r\n"
+            );
 
             // 7. Authenticate as fintech_admin -> +OK
             let mut out7 = Cursor::new(Vec::new());
             let mut w7 = BatchWriter::new(&mut out7);
             let (f7, _) = parser::parse(b"AUTH fintech_admin TestAdmin#2026\r\n").unwrap();
-            execute_command_with_repl(f7, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w7).await.unwrap();
+            execute_command_with_repl(
+                f7,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w7,
+            )
+            .await
+            .unwrap();
             w7.flush_all().await.unwrap();
             assert_eq!(out7.into_inner(), b"+OK\r\n");
 
@@ -5992,15 +7203,46 @@ mod tests {
             let mut out8 = Cursor::new(Vec::new());
             let mut w8 = BatchWriter::new(&mut out8);
             let (f8, _) = parser::parse(b"SET balance 1000000\r\n").unwrap();
-            execute_command_with_repl(f8, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w8).await.unwrap();
+            execute_command_with_repl(
+                f8,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w8,
+            )
+            .await
+            .unwrap();
             w8.flush_all().await.unwrap();
             assert_eq!(out8.into_inner(), b"+OK\r\n");
 
             // 9. Admin creates a new custom role via ACL SETUSER
             let mut out9 = Cursor::new(Vec::new());
             let mut w9 = BatchWriter::new(&mut out9);
-            let (f9, _) = parser::parse(b"ACL SETUSER risk_engine >SafeRisk#99 +@read +@write\r\n").unwrap();
-            execute_command_with_repl(f9, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w9).await.unwrap();
+            let (f9, _) =
+                parser::parse(b"ACL SETUSER risk_engine >SafeRisk#99 +@read +@write\r\n").unwrap();
+            execute_command_with_repl(
+                f9,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w9,
+            )
+            .await
+            .unwrap();
             w9.flush_all().await.unwrap();
             assert_eq!(out9.into_inner(), b"+OK\r\n");
 
@@ -6008,7 +7250,22 @@ mod tests {
             let mut out10 = Cursor::new(Vec::new());
             let mut w10 = BatchWriter::new(&mut out10);
             let (f10, _) = parser::parse(b"ACL USERS\r\n").unwrap();
-            execute_command_with_repl(f10, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w10).await.unwrap();
+            execute_command_with_repl(
+                f10,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w10,
+            )
+            .await
+            .unwrap();
             w10.flush_all().await.unwrap();
             let users_resp = String::from_utf8_lossy(&out10.into_inner()).into_owned();
             assert!(users_resp.contains("risk_engine"));
@@ -6017,7 +7274,22 @@ mod tests {
             let mut out11 = Cursor::new(Vec::new());
             let mut w11 = BatchWriter::new(&mut out11);
             let (f11, _) = parser::parse(b"ACL DELUSER risk_engine\r\n").unwrap();
-            execute_command_with_repl(f11, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w11).await.unwrap();
+            execute_command_with_repl(
+                f11,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w11,
+            )
+            .await
+            .unwrap();
             w11.flush_all().await.unwrap();
             assert_eq!(out11.into_inner(), b":1\r\n");
         });
@@ -6058,7 +7330,22 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut w1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(b"SETBIT flags 0 1\r\n").unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w1).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w1,
+            )
+            .await
+            .unwrap();
             w1.flush_all().await.unwrap();
             assert_eq!(out1.into_inner(), b":0\r\n");
 
@@ -6066,7 +7353,22 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(b"GETBIT flags 0\r\n").unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w2).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w2,
+            )
+            .await
+            .unwrap();
             w2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b":1\r\n");
 
@@ -6074,7 +7376,22 @@ mod tests {
             let mut out3 = Cursor::new(Vec::new());
             let mut w3 = BatchWriter::new(&mut out3);
             let (f3, _) = parser::parse(b"GETBIT flags 1\r\n").unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w3).await.unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w3,
+            )
+            .await
+            .unwrap();
             w3.flush_all().await.unwrap();
             assert_eq!(out3.into_inner(), b":0\r\n");
 
@@ -6082,20 +7399,65 @@ mod tests {
             let (f4, _) = parser::parse(b"SETBIT flags 7 1\r\n").unwrap();
             let mut out4 = Cursor::new(Vec::new());
             let mut w4 = BatchWriter::new(&mut out4);
-            execute_command_with_repl(f4, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w4).await.unwrap();
+            execute_command_with_repl(
+                f4,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w4,
+            )
+            .await
+            .unwrap();
             w4.flush_all().await.unwrap();
 
             let (f5, _) = parser::parse(b"SETBIT flags 15 1\r\n").unwrap();
             let mut out5 = Cursor::new(Vec::new());
             let mut w5 = BatchWriter::new(&mut out5);
-            execute_command_with_repl(f5, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w5).await.unwrap();
+            execute_command_with_repl(
+                f5,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w5,
+            )
+            .await
+            .unwrap();
             w5.flush_all().await.unwrap();
 
             // BITCOUNT flags -> 3
             let mut out6 = Cursor::new(Vec::new());
             let mut w6 = BatchWriter::new(&mut out6);
             let (f6, _) = parser::parse(b"BITCOUNT flags\r\n").unwrap();
-            execute_command_with_repl(f6, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w6).await.unwrap();
+            execute_command_with_repl(
+                f6,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w6,
+            )
+            .await
+            .unwrap();
             w6.flush_all().await.unwrap();
             assert_eq!(out6.into_inner(), b":3\r\n");
 
@@ -6103,7 +7465,22 @@ mod tests {
             let mut out7 = Cursor::new(Vec::new());
             let mut w7 = BatchWriter::new(&mut out7);
             let (f7, _) = parser::parse(b"SETBIT flags 0 0\r\n").unwrap();
-            execute_command_with_repl(f7, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w7).await.unwrap();
+            execute_command_with_repl(
+                f7,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w7,
+            )
+            .await
+            .unwrap();
             w7.flush_all().await.unwrap();
             assert_eq!(out7.into_inner(), b":1\r\n");
 
@@ -6111,7 +7488,22 @@ mod tests {
             let mut out8 = Cursor::new(Vec::new());
             let mut w8 = BatchWriter::new(&mut out8);
             let (f8, _) = parser::parse(b"BITCOUNT flags\r\n").unwrap();
-            execute_command_with_repl(f8, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w8).await.unwrap();
+            execute_command_with_repl(
+                f8,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w8,
+            )
+            .await
+            .unwrap();
             w8.flush_all().await.unwrap();
             assert_eq!(out8.into_inner(), b":2\r\n");
         });
@@ -6134,7 +7526,22 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut w1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(b"XADD events 1000-0 sensor temp\r\n").unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w1).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w1,
+            )
+            .await
+            .unwrap();
             w1.flush_all().await.unwrap();
             assert_eq!(out1.into_inner(), b"$6\r\n1000-0\r\n");
 
@@ -6142,7 +7549,22 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(b"XADD events 1000-1 sensor humidity\r\n").unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w2).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w2,
+            )
+            .await
+            .unwrap();
             w2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b"$6\r\n1000-1\r\n");
 
@@ -6150,7 +7572,22 @@ mod tests {
             let mut out3 = Cursor::new(Vec::new());
             let mut w3 = BatchWriter::new(&mut out3);
             let (f3, _) = parser::parse(b"XLEN events\r\n").unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w3).await.unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w3,
+            )
+            .await
+            .unwrap();
             w3.flush_all().await.unwrap();
             assert_eq!(out3.into_inner(), b":2\r\n");
 
@@ -6158,7 +7595,22 @@ mod tests {
             let mut out4 = Cursor::new(Vec::new());
             let mut w4 = BatchWriter::new(&mut out4);
             let (f4, _) = parser::parse(b"XADD events 1000-0 sensor temp\r\n").unwrap();
-            execute_command_with_repl(f4, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w4).await.unwrap();
+            execute_command_with_repl(
+                f4,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w4,
+            )
+            .await
+            .unwrap();
             w4.flush_all().await.unwrap();
             let err_resp = String::from_utf8_lossy(&out4.into_inner()).into_owned();
             assert!(err_resp.contains("-ERR The ID specified in XADD is equal or smaller"));
@@ -6167,7 +7619,22 @@ mod tests {
             let mut out5 = Cursor::new(Vec::new());
             let mut w5 = BatchWriter::new(&mut out5);
             let (f5, _) = parser::parse(b"XREAD STREAMS events 0-0\r\n").unwrap();
-            execute_command_with_repl(f5, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w5).await.unwrap();
+            execute_command_with_repl(
+                f5,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w5,
+            )
+            .await
+            .unwrap();
             w5.flush_all().await.unwrap();
             let xread_resp = String::from_utf8_lossy(&out5.into_inner()).into_owned();
             assert!(xread_resp.contains("events"));
@@ -6178,7 +7645,22 @@ mod tests {
             let mut out6 = Cursor::new(Vec::new());
             let mut w6 = BatchWriter::new(&mut out6);
             let (f6, _) = parser::parse(b"XRANGE events - +\r\n").unwrap();
-            execute_command_with_repl(f6, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, 1, &tx, &repl_tx, &mut w6).await.unwrap();
+            execute_command_with_repl(
+                f6,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                1,
+                &tx,
+                &repl_tx,
+                &mut w6,
+            )
+            .await
+            .unwrap();
             w6.flush_all().await.unwrap();
             let xrange_resp = String::from_utf8_lossy(&out6.into_inner()).into_owned();
             assert!(xrange_resp.contains("1000-0"));
@@ -6208,7 +7690,22 @@ mod tests {
             let pipeline = parser::parse_pipeline(pipeline_bytes);
             for res in pipeline {
                 let frame = res.unwrap();
-                execute_command_with_repl(frame, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer).await.unwrap();
+                execute_command_with_repl(
+                    frame,
+                    &cache,
+                    &pubsub_hub,
+                    &aof,
+                    &repl_hub,
+                    &acl_engine,
+                    &mut conn_acl,
+                    &mut txn_state,
+                    client_id,
+                    &tx,
+                    &repl_tx,
+                    &mut writer,
+                )
+                .await
+                .unwrap();
             }
             writer.flush_all().await.unwrap();
 
@@ -6241,7 +7738,22 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut w1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(b"MULTI\r\n").unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w1).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w1,
+            )
+            .await
+            .unwrap();
             w1.flush_all().await.unwrap();
             assert_eq!(out1.into_inner(), b"+OK\r\n");
 
@@ -6249,7 +7761,22 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(b"SET {user1}account 1000\r\n").unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w2).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w2,
+            )
+            .await
+            .unwrap();
             w2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b"+QUEUED\r\n");
 
@@ -6257,17 +7784,53 @@ mod tests {
             let mut out3 = Cursor::new(Vec::new());
             let mut w3 = BatchWriter::new(&mut out3);
             let (f3, _) = parser::parse(b"SET {user2}account 2000\r\n").unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w3).await.unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w3,
+            )
+            .await
+            .unwrap();
             w3.flush_all().await.unwrap();
-            assert_eq!(out3.into_inner(), b"-CROSSSLOT Keys in MULTI block hash to different cores\r\n");
+            assert_eq!(
+                out3.into_inner(),
+                b"-CROSSSLOT Keys in MULTI block hash to different cores\r\n"
+            );
 
             // EXEC -> Must abort with -EXECABORT
             let mut out4 = Cursor::new(Vec::new());
             let mut w4 = BatchWriter::new(&mut out4);
             let (f4, _) = parser::parse(b"EXEC\r\n").unwrap();
-            execute_command_with_repl(f4, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w4).await.unwrap();
+            execute_command_with_repl(
+                f4,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w4,
+            )
+            .await
+            .unwrap();
             w4.flush_all().await.unwrap();
-            assert_eq!(out4.into_inner(), b"-EXECABORT Transaction discarded because of cross-slot keys\r\n");
+            assert_eq!(
+                out4.into_inner(),
+                b"-EXECABORT Transaction discarded because of cross-slot keys\r\n"
+            );
 
             // Verify neither key was modified
             assert_eq!(cache.get(b"{user1}account"), None);
@@ -6293,7 +7856,22 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut w1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(b"MULTI\r\n").unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w1).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w1,
+            )
+            .await
+            .unwrap();
             w1.flush_all().await.unwrap();
             assert_eq!(out1.into_inner(), b"+OK\r\n");
 
@@ -6301,7 +7879,22 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(b"SET {u}k 123\r\n").unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w2).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w2,
+            )
+            .await
+            .unwrap();
             w2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b"+QUEUED\r\n");
 
@@ -6309,7 +7902,22 @@ mod tests {
             let mut out3 = Cursor::new(Vec::new());
             let mut w3 = BatchWriter::new(&mut out3);
             let (f3, _) = parser::parse(b"DISCARD\r\n").unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w3).await.unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w3,
+            )
+            .await
+            .unwrap();
             w3.flush_all().await.unwrap();
             assert_eq!(out3.into_inner(), b"+OK\r\n");
 
@@ -6365,7 +7973,22 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut w1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(cmd2.as_bytes()).unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w1).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w1,
+            )
+            .await
+            .unwrap();
             w1.flush_all().await.unwrap();
             let resp1 = String::from_utf8_lossy(&out1.into_inner()).into_owned();
             assert_eq!(resp1, format!("-MOVED {slot2} 127.0.0.1:7001\r\n"));
@@ -6375,7 +7998,22 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(cmd1.as_bytes()).unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w2).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w2,
+            )
+            .await
+            .unwrap();
             w2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b"$-1\r\n");
 
@@ -6420,7 +8058,22 @@ mod tests {
             let mut out1 = Cursor::new(Vec::new());
             let mut w1 = BatchWriter::new(&mut out1);
             let (f1, _) = parser::parse(cmd_ask.as_bytes()).unwrap();
-            execute_command_with_repl(f1, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w1).await.unwrap();
+            execute_command_with_repl(
+                f1,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w1,
+            )
+            .await
+            .unwrap();
             w1.flush_all().await.unwrap();
             let resp1 = String::from_utf8_lossy(&out1.into_inner()).into_owned();
             assert_eq!(resp1, "-ASK 300 127.0.0.1:7001\r\n");
@@ -6430,7 +8083,22 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let (f2, _) = parser::parse(cmd_ask.as_bytes()).unwrap();
-            execute_command_with_repl(f2, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w2).await.unwrap();
+            execute_command_with_repl(
+                f2,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w2,
+            )
+            .await
+            .unwrap();
             w2.flush_all().await.unwrap();
             assert_eq!(out2.into_inner(), b"$9\r\nlocal_val\r\n");
 
@@ -6453,7 +8121,22 @@ mod tests {
             let mut out3 = Cursor::new(Vec::new());
             let mut w3 = BatchWriter::new(&mut out3);
             let (f3, _) = parser::parse(cmd400.as_bytes()).unwrap();
-            execute_command_with_repl(f3, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w3).await.unwrap();
+            execute_command_with_repl(
+                f3,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w3,
+            )
+            .await
+            .unwrap();
             w3.flush_all().await.unwrap();
             let resp3 = String::from_utf8_lossy(&out3.into_inner()).into_owned();
             assert_eq!(resp3, "-MOVED 400 127.0.0.1:7001\r\n");
@@ -6462,7 +8145,22 @@ mod tests {
             let mut out_asking = Cursor::new(Vec::new());
             let mut w_asking = BatchWriter::new(&mut out_asking);
             let (f_asking, _) = parser::parse(b"ASKING\r\n").unwrap();
-            execute_command_with_repl(f_asking, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w_asking).await.unwrap();
+            execute_command_with_repl(
+                f_asking,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w_asking,
+            )
+            .await
+            .unwrap();
             w_asking.flush_all().await.unwrap();
             assert_eq!(out_asking.into_inner(), b"+OK\r\n");
             assert!(txn_state.asking);
@@ -6471,7 +8169,22 @@ mod tests {
             let mut out4 = Cursor::new(Vec::new());
             let mut w4 = BatchWriter::new(&mut out4);
             let (f4, _) = parser::parse(cmd400.as_bytes()).unwrap();
-            execute_command_with_repl(f4, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w4).await.unwrap();
+            execute_command_with_repl(
+                f4,
+                &cache,
+                &pubsub_hub,
+                &aof,
+                &repl_hub,
+                &acl_engine,
+                &mut conn_acl,
+                &mut txn_state,
+                client_id,
+                &tx,
+                &repl_tx,
+                &mut w4,
+            )
+            .await
+            .unwrap();
             w4.flush_all().await.unwrap();
             assert_eq!(out4.into_inner(), b"+OK\r\n");
             assert!(!txn_state.asking);
@@ -6506,40 +8219,68 @@ mod tests {
             String::from_utf8_lossy(&out).into_owned()
         };
 
-        // 1. HELLO 3 -> RESP3 %7 map including version 2.0.0
+        // 1. HELLO 3 -> RESP3 %7 map including current package version
         let h3 = run("HELLO 3", &mut conn_acl, &mut txn);
         assert!(h3.starts_with("%7\r\n"), "HELLO 3 unexpected: {h3}");
         assert!(h3.contains("veldis"));
-        assert!(h3.contains("2.0.0"));
+        assert!(h3.contains(env!("CARGO_PKG_VERSION")));
 
         // 2. Extended Strings + Keyspace: SET EX -> PERSIST -> RENAME -> UNLINK
-        assert_eq!(run("SET k_old hello EX 60", &mut conn_acl, &mut txn), "+OK\r\n");
+        assert_eq!(
+            run("SET k_old hello EX 60", &mut conn_acl, &mut txn),
+            "+OK\r\n"
+        );
         assert_eq!(run("PERSIST k_old", &mut conn_acl, &mut txn), ":1\r\n");
         assert_eq!(run("TTL k_old", &mut conn_acl, &mut txn), ":-1\r\n");
-        assert_eq!(run("RENAME k_old k_new", &mut conn_acl, &mut txn), "+OK\r\n");
+        assert_eq!(
+            run("RENAME k_old k_new", &mut conn_acl, &mut txn),
+            "+OK\r\n"
+        );
         assert_eq!(run("GET k_new", &mut conn_acl, &mut txn), "$5\r\nhello\r\n");
         let mem = run("MEMORY USAGE k_new", &mut conn_acl, &mut txn);
-        assert!(mem.starts_with(':'), "MEMORY USAGE should return integer: {mem}");
+        assert!(
+            mem.starts_with(':'),
+            "MEMORY USAGE should return integer: {mem}"
+        );
         assert_eq!(run("UNLINK k_new", &mut conn_acl, &mut txn), ":1\r\n");
 
         // 3. Sets: SADD / SMEMBERS / SISMEMBER / SREM / SCARD
-        assert_eq!(run("SADD myset alpha beta gamma", &mut conn_acl, &mut txn), ":3\r\n");
-        assert_eq!(run("SISMEMBER myset beta", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(
+            run("SADD myset alpha beta gamma", &mut conn_acl, &mut txn),
+            ":3\r\n"
+        );
+        assert_eq!(
+            run("SISMEMBER myset beta", &mut conn_acl, &mut txn),
+            ":1\r\n"
+        );
         assert_eq!(run("SREM myset beta", &mut conn_acl, &mut txn), ":1\r\n");
         assert_eq!(run("SCARD myset", &mut conn_acl, &mut txn), ":2\r\n");
         let members = run("SMEMBERS myset", &mut conn_acl, &mut txn);
         assert!(members.contains("alpha") && members.contains("gamma"));
 
         // 4. Hashes: HMGET / HKEYS / HVALS / HINCRBY
-        assert_eq!(run("HSET myhash a 1 b 2", &mut conn_acl, &mut txn), ":2\r\n");
+        assert_eq!(
+            run("HSET myhash a 1 b 2", &mut conn_acl, &mut txn),
+            ":2\r\n"
+        );
         let hmget = run("HMGET myhash a missing b", &mut conn_acl, &mut txn);
         assert!(hmget.starts_with("*3\r\n") && hmget.contains("$-1\r\n"));
         assert!(run("HKEYS myhash", &mut conn_acl, &mut txn).contains("a"));
         assert!(run("HVALS myhash", &mut conn_acl, &mut txn).contains("2"));
-        assert_eq!(run("HINCRBY myhash a 9", &mut conn_acl, &mut txn), ":10\r\n");
+        assert_eq!(
+            run("HINCRBY myhash a 9", &mut conn_acl, &mut txn),
+            ":10\r\n"
+        );
 
         // 5. Dynamic ACL: ACL SETUSER -> AUTH -> ACL DELUSER
-        assert_eq!(run("ACL SETUSER svc >secret +GET +PING", &mut conn_acl, &mut txn), "+OK\r\n");
+        assert_eq!(
+            run(
+                "ACL SETUSER svc >secret +GET +PING",
+                &mut conn_acl,
+                &mut txn
+            ),
+            "+OK\r\n"
+        );
         let mut svc_acl = ConnectionAcl::default();
         assert_eq!(run("AUTH svc secret", &mut svc_acl, &mut txn), "+OK\r\n");
         assert_eq!(run("PING", &mut svc_acl, &mut txn), "+PONG\r\n");
@@ -6548,28 +8289,85 @@ mod tests {
 
         // 6. Embedded Lua 5.4 SCRIPT LOAD / SCRIPT EXISTS / EVALSHA / SCRIPT FLUSH
         let script = b"return redis.call('SET', KEYS[1], ARGV[1])";
-        let load_wire = format!("*3\r\n$6\r\nSCRIPT\r\n$4\r\nLOAD\r\n${}\r\n{}\r\n", script.len(), std::str::from_utf8(script).unwrap());
+        let load_wire = format!(
+            "*3\r\n$6\r\nSCRIPT\r\n$4\r\nLOAD\r\n${}\r\n{}\r\n",
+            script.len(),
+            std::str::from_utf8(script).unwrap()
+        );
         let (f_load, _) = parser::parse(load_wire.as_bytes()).unwrap();
         let mut out_load = Vec::new();
-        execute_sync_shared(&f_load, &ctx.cache, &ctx.aof, &ctx.acl, &mut conn_acl, &mut txn, Some(&ctx), &mut out_load);
+        execute_sync_shared(
+            &f_load,
+            &ctx.cache,
+            &ctx.aof,
+            &ctx.acl,
+            &mut conn_acl,
+            &mut txn,
+            Some(&ctx),
+            &mut out_load,
+        );
         let load_resp = String::from_utf8_lossy(&out_load);
-        let sha = load_resp.lines().nth(1).expect("sha1 bulk string").to_string();
+        let sha = load_resp
+            .lines()
+            .nth(1)
+            .expect("sha1 bulk string")
+            .to_string();
         assert_eq!(sha.len(), 40);
-        assert_eq!(run(&format!("SCRIPT EXISTS {sha} deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"), &mut conn_acl, &mut txn), "*2\r\n:1\r\n:0\r\n");
-        assert_eq!(run(&format!("EVALSHA {sha} 1 lua_key lua_val"), &mut conn_acl, &mut txn), "+OK\r\n");
-        assert_eq!(run("GET lua_key", &mut conn_acl, &mut txn), "$7\r\nlua_val\r\n");
+        assert_eq!(
+            run(
+                &format!("SCRIPT EXISTS {sha} deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                &mut conn_acl,
+                &mut txn
+            ),
+            "*2\r\n:1\r\n:0\r\n"
+        );
+        assert_eq!(
+            run(
+                &format!("EVALSHA {sha} 1 lua_key lua_val"),
+                &mut conn_acl,
+                &mut txn
+            ),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            run("GET lua_key", &mut conn_acl, &mut txn),
+            "$7\r\nlua_val\r\n"
+        );
         assert_eq!(run("SCRIPT FLUSH", &mut conn_acl, &mut txn), "+OK\r\n");
 
         // 7. HNSW Vector engine: VADD / VSEARCH / VLEN / VINFO / VDEL
-        assert_eq!(run("VADD embeddings doc_a [1.0,0.0,0.0]", &mut conn_acl, &mut txn), ":1\r\n");
-        assert_eq!(run("VADD embeddings doc_b [0.0,1.0,0.0]", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(
+            run(
+                "VADD embeddings doc_a [1.0,0.0,0.0]",
+                &mut conn_acl,
+                &mut txn
+            ),
+            ":1\r\n"
+        );
+        assert_eq!(
+            run(
+                "VADD embeddings doc_b [0.0,1.0,0.0]",
+                &mut conn_acl,
+                &mut txn
+            ),
+            ":1\r\n"
+        );
         assert_eq!(run("VLEN embeddings", &mut conn_acl, &mut txn), ":2\r\n");
         let vinfo = run("VINFO embeddings", &mut conn_acl, &mut txn);
-        assert!(vinfo.contains("dim") && vinfo.contains("cosine"), "VINFO: {vinfo}");
-        let vsearch = run("VSEARCH embeddings 1 [0.99,0.01,0.0] WITHSCORES", &mut conn_acl, &mut txn);
+        assert!(
+            vinfo.contains("dim") && vinfo.contains("cosine"),
+            "VINFO: {vinfo}"
+        );
+        let vsearch = run(
+            "VSEARCH embeddings 1 [0.99,0.01,0.0] WITHSCORES",
+            &mut conn_acl,
+            &mut txn,
+        );
         assert!(vsearch.contains("doc_a"), "VSEARCH: {vsearch}");
-        assert_eq!(run("VDEL embeddings doc_b", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(
+            run("VDEL embeddings doc_b", &mut conn_acl, &mut txn),
+            ":1\r\n"
+        );
         assert_eq!(run("VLEN embeddings", &mut conn_acl, &mut txn), ":1\r\n");
     }
 }
-

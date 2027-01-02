@@ -20,21 +20,36 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Install Redis CLI tools for compatibility checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-tools
 
       - name: Setup Node.js for Studio verification
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
       - name: Clippy lint check (all targets, deny warnings)
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Dependency security audit (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run library unit tests
         run: cargo test --lib
 
-      - name: Run Studio API integration tests
-        run: cargo test --test studio_api_test
+      - name: Run Studio API & v2.1 production integration tests
+        run: |
+          cargo test --test studio_api_test
+          cargo test --test v21_production_test
 
       - name: Run concurrency & latency stress tests
         run: |
@@ -42,11 +57,30 @@ jobs:
           cargo test --test advanced_stress_test
           cargo test --release --test enterprise_stress_test
 
-      - name: Verify Studio Next.js build
+      - name: Verify Studio TypeScript & Next.js production build
         working-directory: studio
         run: |
           npm ci
+          npx tsc --noEmit
           npm run build
+
+      - name: Docker image build & runtime smoke test
+        run: |
+          docker build -t veldis:ci-test .
+          docker run -d --name veldis-ci-smoke \
+            -e VELDIS_BIND_ADDR="0.0.0.0:6379" \
+            -e STUDIO_BIND_ADDR="0.0.0.0:8080" \
+            -e VELDIS_REQUIRE_PASS="ci_smoke_secret" \
+            -e STUDIO_AUTH_TOKEN="ci_studio_secret" \
+            veldis:ci-test
+          trap 'docker rm -f veldis-ci-smoke >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if docker exec veldis-ci-smoke curl -sf http://127.0.0.1:8080/api/health >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker exec veldis-ci-smoke curl -sf http://127.0.0.1:8080/readyz
 
       - name: Build & package Linux x86_64 release binary
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'

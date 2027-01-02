@@ -197,7 +197,10 @@ impl<T, const CAP: usize> Default for SpscQueue<T, CAP> {
 impl<T, const CAP: usize> SpscQueue<T, CAP> {
     /// Creates a new wait-free `SpscQueue` with compile-time power-of-two capacity `CAP`.
     pub fn new() -> Self {
-        assert!(CAP > 0 && (CAP & (CAP - 1)) == 0, "Capacity must be a power of two");
+        assert!(
+            CAP > 0 && (CAP & (CAP - 1)) == 0,
+            "Capacity must be a power of two"
+        );
         let mut buffer = Vec::with_capacity(CAP);
         buffer.resize_with(CAP, || None);
         Self {
@@ -365,10 +368,7 @@ impl PubSubHub {
         channel_subs.insert(subscriber_id, sender);
 
         // 2. Track channel in subscriber's active set
-        let sub_set = inner
-            .subscriber_channels
-            .entry(subscriber_id)
-            .or_default();
+        let sub_set = inner.subscriber_channels.entry(subscriber_id).or_default();
         sub_set.insert(channel.to_vec());
 
         sub_set.len()

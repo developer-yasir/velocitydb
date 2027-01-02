@@ -195,14 +195,18 @@ where
         let s = lua.create_string(k).map_err(|e| e.to_string())?;
         keys_tbl.set(i + 1, s).map_err(|e| e.to_string())?;
     }
-    lua.globals().set("KEYS", keys_tbl).map_err(|e| e.to_string())?;
+    lua.globals()
+        .set("KEYS", keys_tbl)
+        .map_err(|e| e.to_string())?;
 
     let argv_tbl: Table = lua.create_table().map_err(|e| e.to_string())?;
     for (i, a) in argv.iter().enumerate() {
         let s = lua.create_string(a).map_err(|e| e.to_string())?;
         argv_tbl.set(i + 1, s).map_err(|e| e.to_string())?;
     }
-    lua.globals().set("ARGV", argv_tbl).map_err(|e| e.to_string())?;
+    lua.globals()
+        .set("ARGV", argv_tbl)
+        .map_err(|e| e.to_string())?;
 
     let redis_tbl = lua.create_table().map_err(|e| e.to_string())?;
 
@@ -229,7 +233,9 @@ where
         .map_err(|e| e.to_string())?;
 
     let sha1hex_fn = lua
-        .create_function(|_, input: mlua::String| Ok(SharedLuaRegistry::sha1_hex(&input.as_bytes())))
+        .create_function(|_, input: mlua::String| {
+            Ok(SharedLuaRegistry::sha1_hex(&input.as_bytes()))
+        })
         .map_err(|e| e.to_string())?;
     redis_tbl
         .set("sha1hex", sha1hex_fn)

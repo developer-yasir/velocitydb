@@ -12,12 +12,14 @@ use crate::db::{fast_hash_bytes, FastBuildHasher, FastMap};
 use parking_lot::RwLock;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::time::Instant;
 
-const DEFAULT_M: usize = 16;
-const DEFAULT_M_MAX0: usize = 32;
-const DEFAULT_EF_CONSTRUCTION: usize = 64;
-const DEFAULT_EF_SEARCH: usize = 64;
+pub const DEFAULT_M: usize = 16;
+pub const DEFAULT_M_MAX0: usize = 32;
+pub const DEFAULT_EF_CONSTRUCTION: usize = 64;
+pub const DEFAULT_EF_SEARCH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorMetric {
@@ -46,6 +48,56 @@ impl VectorMetric {
             Self::InnerProduct => "ip",
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Cosine => 0,
+            Self::L2 => 1,
+            Self::InnerProduct => 2,
+        }
+    }
+
+    pub fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Cosine),
+            1 => Some(Self::L2),
+            2 => Some(Self::InnerProduct),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HnswParams {
+    pub m: usize,
+    pub ef_construction: usize,
+    pub ef_search: usize,
+}
+
+impl Default for HnswParams {
+    fn default() -> Self {
+        Self {
+            m: DEFAULT_M,
+            ef_construction: DEFAULT_EF_CONSTRUCTION,
+            ef_search: DEFAULT_EF_SEARCH,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VectorDocSnapshot {
+    pub doc_id: Vec<u8>,
+    pub vec: Vec<f32>,
+    pub meta: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VectorIndexSnapshot {
+    pub name: Vec<u8>,
+    pub dim: usize,
+    pub metric: VectorMetric,
+    pub params: HnswParams,
+    pub docs: Vec<VectorDocSnapshot>,
 }
 
 #[inline]
@@ -164,6 +216,7 @@ struct HnswNode {
 pub struct HnswIndex {
     dim: usize,
     metric: VectorMetric,
+    params: HnswParams,
     nodes: Vec<HnswNode>,
     doc_to_idx: FastMap<Vec<u8>, usize>,
     entry_point: Option<usize>,
@@ -177,9 +230,17 @@ type VectorIndexMap = FastMap<Vec<u8>, Arc<RwLock<HnswIndex>>>;
 
 impl HnswIndex {
     pub fn new(dim: usize, metric: VectorMetric) -> Self {
+        Self::with_params(dim, metric, HnswParams::default())
+    }
+
+    pub fn with_params(dim: usize, metric: VectorMetric, mut params: HnswParams) -> Self {
+        params.m = params.m.clamp(4, 64);
+        params.ef_construction = params.ef_construction.clamp(8, 512);
+        params.ef_search = params.ef_search.clamp(8, 512);
         Self {
             dim,
             metric,
+            params,
             nodes: Vec::new(),
             doc_to_idx: HashMap::with_hasher(FastBuildHasher),
             entry_point: None,
@@ -196,20 +257,13 @@ impl HnswIndex {
         x ^= x << 25;
         x ^= x >> 27;
         self.rng_state = x;
-        let u = ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64)
-            / ((1u64 << 53) as f64);
-        let ml = 1.0 / (DEFAULT_M as f64).ln();
+        let u = ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / ((1u64 << 53) as f64);
+        let ml = 1.0 / (self.params.m as f64).ln();
         let lvl = (-u.max(1e-9).ln() * ml) as usize;
         lvl.min(8)
     }
 
-    fn search_layer(
-        &self,
-        query: &[f32],
-        entry: usize,
-        ef: usize,
-        layer: usize,
-    ) -> Vec<Candidate> {
+    fn search_layer(&self, query: &[f32], entry: usize, ef: usize, layer: usize) -> Vec<Candidate> {
         let mut visited = HashSet::new();
         visited.insert(entry);
 
@@ -261,13 +315,27 @@ impl HnswIndex {
         if vec.len() != self.dim {
             return Err("ERR vector dimension mismatch for index");
         }
+        if vec.iter().any(|&v| !v.is_finite()) {
+            return Err("ERR vector component must be finite");
+        }
+        let mut is_new = true;
         if let Some(&old_idx) = self.doc_to_idx.get(doc_id) {
             if !self.nodes[old_idx].deleted {
                 self.nodes[old_idx].deleted = true;
                 self.live_count = self.live_count.saturating_sub(1);
+                is_new = false;
             }
         }
 
+        if self.nodes.len() >= 128 && self.live_count * 2 <= self.nodes.len() {
+            self.compact();
+        }
+
+        self.insert_internal(doc_id, vec, meta);
+        Ok(is_new)
+    }
+
+    fn insert_internal(&mut self, doc_id: &[u8], vec: Vec<f32>, meta: Option<Vec<u8>>) {
         let level = self.random_level();
         let new_idx = self.nodes.len();
         self.nodes.push(HnswNode {
@@ -283,19 +351,26 @@ impl HnswIndex {
         let Some(mut curr_ep) = self.entry_point else {
             self.entry_point = Some(new_idx);
             self.max_level = level;
-            return Ok(true);
+            return;
         };
 
-        let mut curr_dist = distance(&self.nodes[new_idx].vec, &self.nodes[curr_ep].vec, self.metric);
+        let mut curr_dist = distance(
+            &self.nodes[new_idx].vec,
+            &self.nodes[curr_ep].vec,
+            self.metric,
+        );
 
-        // Greedy descent above target node level
         if self.max_level > level {
             for lc in ((level + 1)..=self.max_level).rev() {
                 loop {
                     let mut changed = false;
                     if lc < self.nodes[curr_ep].neighbors.len() {
                         for &nbr in &self.nodes[curr_ep].neighbors[lc] {
-                            let d = distance(&self.nodes[new_idx].vec, &self.nodes[nbr].vec, self.metric);
+                            let d = distance(
+                                &self.nodes[new_idx].vec,
+                                &self.nodes[nbr].vec,
+                                self.metric,
+                            );
                             if d < curr_dist {
                                 curr_dist = d;
                                 curr_ep = nbr;
@@ -310,14 +385,19 @@ impl HnswIndex {
             }
         }
 
+        let m_max0 = self.params.m.saturating_mul(2);
         let top_connect = level.min(self.max_level);
         for lc in (0..=top_connect).rev() {
-            let mut candidates =
-                self.search_layer(&self.nodes[new_idx].vec, curr_ep, DEFAULT_EF_CONSTRUCTION, lc);
+            let mut candidates = self.search_layer(
+                &self.nodes[new_idx].vec,
+                curr_ep,
+                self.params.ef_construction,
+                lc,
+            );
             if let Some(best) = candidates.first() {
                 curr_ep = best.id;
             }
-            let max_conn = if lc == 0 { DEFAULT_M_MAX0 } else { DEFAULT_M };
+            let max_conn = if lc == 0 { m_max0 } else { self.params.m };
             candidates.truncate(max_conn);
             let selected: Vec<usize> = candidates.into_iter().map(|c| c.id).collect();
 
@@ -343,8 +423,28 @@ impl HnswIndex {
             self.max_level = level;
             self.entry_point = Some(new_idx);
         }
+    }
 
-        Ok(true)
+    fn compact(&mut self) {
+        let live_docs: Vec<VectorDocSnapshot> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.deleted)
+            .map(|n| VectorDocSnapshot {
+                doc_id: n.doc_id.clone(),
+                vec: n.vec.clone(),
+                meta: n.meta.clone(),
+            })
+            .collect();
+        self.nodes.clear();
+        self.doc_to_idx.clear();
+        self.entry_point = None;
+        self.max_level = 0;
+        self.live_count = 0;
+        self.rng_state = 0x9E37_79B9_7F4A_7C15;
+        for doc in live_docs {
+            self.insert_internal(&doc.doc_id, doc.vec, doc.meta);
+        }
     }
 
     pub fn delete(&mut self, doc_id: &[u8]) -> bool {
@@ -352,6 +452,9 @@ impl HnswIndex {
             if !self.nodes[idx].deleted {
                 self.nodes[idx].deleted = true;
                 self.live_count = self.live_count.saturating_sub(1);
+                if self.nodes.len() >= 128 && self.live_count * 2 <= self.nodes.len() {
+                    self.compact();
+                }
                 return true;
             }
         }
@@ -361,6 +464,9 @@ impl HnswIndex {
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<VectorSearchHit>, &'static str> {
         if query.len() != self.dim {
             return Err("ERR query vector dimension mismatch for index");
+        }
+        if query.iter().any(|&v| !v.is_finite()) {
+            return Err("ERR query vector component must be finite");
         }
         if k == 0 || self.live_count == 0 {
             return Ok(Vec::new());
@@ -389,7 +495,8 @@ impl HnswIndex {
             }
         }
 
-        let ef = DEFAULT_EF_SEARCH.max(k * 2);
+        let deleted_pad = self.nodes.len().saturating_sub(self.live_count).min(256);
+        let ef = self.params.ef_search.max(k * 2 + deleted_pad);
         let candidates = self.search_layer(query, curr_ep, ef, 0);
         let mut out = Vec::with_capacity(k);
         for c in candidates {
@@ -423,12 +530,42 @@ impl HnswIndex {
     pub fn metric(&self) -> VectorMetric {
         self.metric
     }
+
+    pub fn params(&self) -> HnswParams {
+        self.params
+    }
+
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|n| {
+                64 + n.doc_id.len()
+                    + n.vec.len() * std::mem::size_of::<f32>()
+                    + n.meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                    + n.neighbors.iter().map(|v| v.len() * 8 + 24).sum::<usize>()
+            })
+            .sum()
+    }
+
+    pub fn export_docs(&self) -> Vec<VectorDocSnapshot> {
+        self.nodes
+            .iter()
+            .filter(|n| !n.deleted)
+            .map(|n| VectorDocSnapshot {
+                doc_id: n.doc_id.clone(),
+                vec: n.vec.clone(),
+                meta: n.meta.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Multi-index thread-safe AI Vector Store shared across Veldis workers.
 #[derive(Debug, Clone)]
 pub struct SharedVectorEngine {
     indexes: Arc<RwLock<VectorIndexMap>>,
+    search_count: Arc<AtomicU64>,
+    search_total_micros: Arc<AtomicU64>,
 }
 
 impl Default for SharedVectorEngine {
@@ -441,6 +578,8 @@ impl SharedVectorEngine {
     pub fn new() -> Self {
         Self {
             indexes: Arc::new(RwLock::new(HashMap::with_hasher(FastBuildHasher))),
+            search_count: Arc::new(AtomicU64::new(0)),
+            search_total_micros: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -452,8 +591,23 @@ impl SharedVectorEngine {
         metric: VectorMetric,
         meta: Option<Vec<u8>>,
     ) -> Result<bool, &'static str> {
+        self.add_with_params(index_name, doc_id, vec, metric, HnswParams::default(), meta)
+    }
+
+    pub fn add_with_params(
+        &self,
+        index_name: &[u8],
+        doc_id: &[u8],
+        vec: Vec<f32>,
+        metric: VectorMetric,
+        params: HnswParams,
+        meta: Option<Vec<u8>>,
+    ) -> Result<bool, &'static str> {
         if vec.is_empty() {
             return Err("ERR vector cannot be empty");
+        }
+        if vec.iter().any(|&v| !v.is_finite()) {
+            return Err("ERR vector component must be finite");
         }
         let dim = vec.len();
         let idx_arc = {
@@ -465,7 +619,9 @@ impl SharedVectorEngine {
             None => {
                 let mut w = self.indexes.write();
                 w.entry(index_name.to_vec())
-                    .or_insert_with(|| Arc::new(RwLock::new(HnswIndex::new(dim, metric))))
+                    .or_insert_with(|| {
+                        Arc::new(RwLock::new(HnswIndex::with_params(dim, metric, params)))
+                    })
                     .clone()
             }
         };
@@ -479,6 +635,7 @@ impl SharedVectorEngine {
         k: usize,
         query: &[f32],
     ) -> Result<Vec<VectorSearchHit>, &'static str> {
+        let t0 = Instant::now();
         let idx_arc = {
             let r = self.indexes.read();
             r.get(index_name).cloned()
@@ -487,7 +644,12 @@ impl SharedVectorEngine {
             return Ok(Vec::new());
         };
         let idx = idx_arc.read();
-        idx.search(query, k)
+        let res = idx.search(query, k)?;
+        let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
+        self.search_count.fetch_add(1, AtomicOrdering::Relaxed);
+        self.search_total_micros
+            .fetch_add(elapsed_us, AtomicOrdering::Relaxed);
+        Ok(res)
     }
 
     pub fn del(&self, index_name: &[u8], doc_id: &[u8]) -> bool {
@@ -499,6 +661,14 @@ impl SharedVectorEngine {
             return idx_arc.write().delete(doc_id);
         }
         false
+    }
+
+    pub fn drop_index(&self, index_name: &[u8]) -> bool {
+        self.indexes.write().remove(index_name).is_some()
+    }
+
+    pub fn clear(&self) {
+        self.indexes.write().clear();
     }
 
     pub fn len(&self, index_name: &[u8]) -> usize {
@@ -518,6 +688,24 @@ impl SharedVectorEngine {
         Some((idx.len(), idx.dim(), idx.metric().as_str()))
     }
 
+    pub fn info_detailed(
+        &self,
+        index_name: &[u8],
+    ) -> Option<(usize, usize, &'static str, HnswParams, usize)> {
+        let idx_arc = {
+            let r = self.indexes.read();
+            r.get(index_name).cloned()
+        }?;
+        let idx = idx_arc.read();
+        Some((
+            idx.len(),
+            idx.dim(),
+            idx.metric().as_str(),
+            idx.params(),
+            idx.estimated_memory_bytes(),
+        ))
+    }
+
     pub fn index_count(&self) -> usize {
         self.indexes.read().len()
     }
@@ -525,6 +713,58 @@ impl SharedVectorEngine {
     pub fn total_vectors(&self) -> usize {
         let r = self.indexes.read();
         r.values().map(|a| a.read().len()).sum()
+    }
+
+    pub fn memory_usage(&self) -> usize {
+        let r = self.indexes.read();
+        r.values().map(|a| a.read().estimated_memory_bytes()).sum()
+    }
+
+    #[inline]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.memory_usage()
+    }
+
+    pub fn search_stats(&self) -> (u64, f64) {
+        let count = self.search_count.load(AtomicOrdering::Relaxed);
+        if count == 0 {
+            return (0, 0.0);
+        }
+        let total = self.search_total_micros.load(AtomicOrdering::Relaxed);
+        (count, (total as f64) / (count as f64))
+    }
+
+    pub fn export_snapshots(&self) -> Vec<VectorIndexSnapshot> {
+        let r = self.indexes.read();
+        r.iter()
+            .filter_map(|(name, idx_arc)| {
+                let idx = idx_arc.read();
+                let docs = idx.export_docs();
+                if docs.is_empty() && idx.dim() == 0 {
+                    return None;
+                }
+                Some(VectorIndexSnapshot {
+                    name: name.clone(),
+                    dim: idx.dim(),
+                    metric: idx.metric(),
+                    params: idx.params(),
+                    docs,
+                })
+            })
+            .collect()
+    }
+
+    pub fn restore_snapshot(&self, snap: VectorIndexSnapshot) {
+        if snap.dim == 0 {
+            return;
+        }
+        let mut hnsw = HnswIndex::with_params(snap.dim, snap.metric, snap.params);
+        for doc in snap.docs {
+            let _ = hnsw.insert(&doc.doc_id, doc.vec, doc.meta);
+        }
+        self.indexes
+            .write()
+            .insert(snap.name, Arc::new(RwLock::new(hnsw)));
     }
 
     pub fn parse_vector(spec: &[u8]) -> Result<Vec<f32>, &'static str> {
@@ -587,16 +827,56 @@ mod tests {
             .unwrap();
 
         assert_eq!(engine.len(b"embeddings"), 3);
-        let top = engine.search(b"embeddings", 2, &[0.98, 0.02, 0.0, 0.0]).unwrap();
+        let top = engine
+            .search(b"embeddings", 2, &[0.98, 0.02, 0.0, 0.0])
+            .unwrap();
         assert_eq!(top.len(), 2);
         assert_eq!(top[0].0, b"doc1");
         assert_eq!(top[1].0, b"doc3");
         assert!(top[0].1 > 0.99);
 
+        // Overwrite existing doc1 -> returns false (updated) and preserves count 3
+        assert!(!engine
+            .add(
+                b"embeddings",
+                b"doc1",
+                vec![1.0, 0.0, 0.0, 0.0],
+                VectorMetric::Cosine,
+                None,
+            )
+            .unwrap());
+        assert_eq!(engine.len(b"embeddings"), 3);
+
         assert!(engine.del(b"embeddings", b"doc1"));
         assert_eq!(engine.len(b"embeddings"), 2);
-        let after_del = engine.search(b"embeddings", 1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        let after_del = engine
+            .search(b"embeddings", 1, &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
         assert_eq!(after_del[0].0, b"doc3");
+
+        // Reject NaN/Inf directly inside HnswIndex
+        assert!(engine
+            .add(
+                b"embeddings",
+                b"bad",
+                vec![f32::NAN, 0.0, 0.0, 0.0],
+                VectorMetric::Cosine,
+                None
+            )
+            .is_err());
+        assert!(engine
+            .search(b"embeddings", 1, &[f32::INFINITY, 0.0, 0.0, 0.0])
+            .is_err());
+
+        // Export & restore snapshot preserves vectors and drops removed docs
+        let snaps = engine.export_snapshots();
+        let restored = SharedVectorEngine::new();
+        for s in snaps {
+            restored.restore_snapshot(s);
+        }
+        assert_eq!(restored.len(b"embeddings"), 2);
+        assert!(restored.drop_index(b"embeddings"));
+        assert_eq!(restored.index_count(), 0);
     }
 
     #[test]

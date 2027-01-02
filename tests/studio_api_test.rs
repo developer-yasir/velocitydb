@@ -48,7 +48,9 @@ async fn test_studio_key_store_crud_lifecycle() {
     // 1. Initial defaults
     {
         let store = key_store.read().await;
-        assert!(store.keys.contains_key("{tenant:101}session:user_token:9941"));
+        assert!(store
+            .keys
+            .contains_key("{tenant:101}session:user_token:9941"));
         assert_eq!(store.keys.len(), 6);
     }
 
@@ -185,7 +187,8 @@ async fn exec_studio(addr: std::net::SocketAddr, cmd: &str) -> String {
 
 #[tokio::test]
 async fn test_studio_metrics_readyz_and_v2_commands() {
-    let temp_dir = std::env::temp_dir().join(format!("veldis_v2_studio_test_{}", std::process::id()));
+    let temp_dir =
+        std::env::temp_dir().join(format!("veldis_v2_studio_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&temp_dir);
 
     let telemetry = Arc::new(RwLock::new(TelemetryData::default()));
@@ -213,26 +216,58 @@ async fn test_studio_metrics_readyz_and_v2_commands() {
     )
     .await;
     assert!(ready_resp.contains("200 OK"), "readyz failed: {ready_resp}");
-    assert!(ready_resp.ends_with("ready\n"), "unexpected readyz body: {ready_resp}");
+    assert!(
+        ready_resp.ends_with("ready\n"),
+        "unexpected readyz body: {ready_resp}"
+    );
 
     // 2. Execute v2.0 Set, String, Hash, ZSet, Vector, Lua, and Snapshot commands via /api/exec
-    assert!(exec_studio(addr, "SADD v2:tags rust fast vector").await.contains("3"));
-    assert!(exec_studio(addr, "SISMEMBER v2:tags rust").await.contains("1"));
+    assert!(exec_studio(addr, "SADD v2:tags rust fast vector")
+        .await
+        .contains("3"));
+    assert!(exec_studio(addr, "SISMEMBER v2:tags rust")
+        .await
+        .contains("1"));
     assert!(exec_studio(addr, "SCARD v2:tags").await.contains("3"));
     assert!(exec_studio(addr, "APPEND v2:msg hello").await.contains("5"));
-    assert!(exec_studio(addr, "APPEND v2:msg _world").await.contains("11"));
+    assert!(exec_studio(addr, "APPEND v2:msg _world")
+        .await
+        .contains("11"));
     assert!(exec_studio(addr, "STRLEN v2:msg").await.contains("11"));
-    assert!(exec_studio(addr, "GETDEL v2:msg").await.contains("hello_world"));
-    assert!(exec_studio(addr, "HSET v2:user score 10 name alice").await.contains("2"));
-    assert!(exec_studio(addr, "HINCRBY v2:user score 5").await.contains("15"));
-    assert!(exec_studio(addr, "ZADD v2:lb 100 p1 200 p2").await.contains("2"));
-    assert!(exec_studio(addr, "ZINCRBY v2:lb 50 p1").await.contains("150"));
+    assert!(exec_studio(addr, "GETDEL v2:msg")
+        .await
+        .contains("hello_world"));
+    assert!(exec_studio(addr, "HSET v2:user score 10 name alice")
+        .await
+        .contains("2"));
+    assert!(exec_studio(addr, "HINCRBY v2:user score 5")
+        .await
+        .contains("15"));
+    assert!(exec_studio(addr, "ZADD v2:lb 100 p1 200 p2")
+        .await
+        .contains("2"));
+    assert!(exec_studio(addr, "ZINCRBY v2:lb 50 p1")
+        .await
+        .contains("150"));
     assert!(exec_studio(addr, "ZRANK v2:lb p1").await.contains("0"));
-    assert!(exec_studio(addr, "VADD vec:docs doc1 [1.0,0.0,0.0]").await.contains("1"));
-    assert!(exec_studio(addr, "VSEARCH vec:docs 1 [0.95,0.05,0.0] WITHSCORES").await.contains("doc1"));
-    assert!(exec_studio(addr, "EVAL \"return redis.call('INCR', KEYS[1])\" 1 lua:cnt").await.contains("1"));
+    assert!(exec_studio(addr, "VADD vec:docs doc1 [1.0,0.0,0.0]")
+        .await
+        .contains("1"));
+    assert!(
+        exec_studio(addr, "VSEARCH vec:docs 1 [0.95,0.05,0.0] WITHSCORES")
+            .await
+            .contains("doc1")
+    );
+    assert!(exec_studio(
+        addr,
+        "EVAL \"return redis.call('INCR', KEYS[1])\" 1 lua:cnt"
+    )
+    .await
+    .contains("1"));
     assert!(exec_studio(addr, "SAVE").await.contains("OK"));
-    assert!(exec_studio(addr, "BGREWRITEAOF").await.contains("Background append only file rewriting started"));
+    assert!(exec_studio(addr, "BGREWRITEAOF")
+        .await
+        .contains("Background append only file rewriting started"));
 
     // Wait briefly for BGREWRITEAOF background thread
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -244,7 +279,7 @@ async fn test_studio_metrics_readyz_and_v2_commands() {
     )
     .await;
     assert!(metrics_resp.contains("200 OK"));
-    assert!(metrics_resp.contains("veldis_info{version=\"2.0.0\""));
+    assert!(metrics_resp.contains("veldis_info{version=\"2.1.0\""));
     assert!(metrics_resp.contains("veldis_vector_indexes_total 1"));
     assert!(metrics_resp.contains("veldis_vectors_total 1"));
     assert!(metrics_resp.contains("veldis_lua_scripts_cached 1"));
@@ -257,8 +292,10 @@ async fn test_studio_metrics_readyz_and_v2_commands() {
     cfg_reload.aof_enabled = false;
     let ctx_reload = ServerContext::new(cfg_reload).expect("reload from snapshot");
     assert_eq!(ctx_reload.cache.scard(b"v2:tags").unwrap(), 3);
-    assert_eq!(ctx_reload.cache.get(b"lua:cnt").as_deref(), Some(b"1".as_slice()));
+    assert_eq!(
+        ctx_reload.cache.get(b"lua:cnt").as_deref(),
+        Some(b"1".as_slice())
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
-

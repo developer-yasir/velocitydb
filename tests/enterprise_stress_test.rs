@@ -129,10 +129,20 @@ fn test_enterprise_certification_suite() {
     let current_mem = evict_cache.memory_usage();
 
     println!("    * Injected Keys           : {}", EVICTION_KEY_COUNT);
-    println!("    * Configured MaxMemory    : {:.2} MB", max_mem_limit as f64 / (1024.0 * 1024.0));
-    println!("    * Current Cache Memory    : {:.2} MB", current_mem as f64 / (1024.0 * 1024.0));
+    println!(
+        "    * Configured MaxMemory    : {:.2} MB",
+        max_mem_limit as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "    * Current Cache Memory    : {:.2} MB",
+        current_mem as f64 / (1024.0 * 1024.0)
+    );
     println!("    * Synchronous Evictions   : {} keys", evictions_count);
-    println!("    * Eviction Audit Time     : {:.3} ms ({:.2} ops/sec)", evict_elapsed.as_secs_f64() * 1000.0, EVICTION_KEY_COUNT as f64 / evict_elapsed.as_secs_f64());
+    println!(
+        "    * Eviction Audit Time     : {:.3} ms ({:.2} ops/sec)",
+        evict_elapsed.as_secs_f64() * 1000.0,
+        EVICTION_KEY_COUNT as f64 / evict_elapsed.as_secs_f64()
+    );
 
     assert!(evictions_count > 0, "Eviction count must be greater than 0");
     assert!(
@@ -146,7 +156,9 @@ fn test_enterprise_certification_suite() {
     // Recent key must remain resident
     let last_key = format!("evict_key_{}", EVICTION_KEY_COUNT - 1).into_bytes();
     assert!(evict_cache.get(&last_key).is_some());
-    println!("    [PASSED] Eviction audit confirmed: strict memory ceiling maintained, zero blocking.");
+    println!(
+        "    [PASSED] Eviction audit confirmed: strict memory ceiling maintained, zero blocking."
+    );
 
     // -------------------------------------------------------------------------
     // PILLAR 2: CLUSTER ROUTING (-MOVED & -ASK REDIRECTS)
@@ -210,18 +222,27 @@ fn test_enterprise_certification_suite() {
     println!("    * Instant -MOVED Redirects: {}", moved_count);
     println!("    * Local Hash Slot Queries : {}", local_count);
     println!("    * Migration -ASK Verified : Slot {}", migrating_slot);
-    println!("    * Cluster Routing Time    : {:.3} ms ({:.2} lookups/sec)", cluster_elapsed.as_secs_f64() * 1000.0, CLUSTER_KEY_COUNT as f64 / cluster_elapsed.as_secs_f64());
+    println!(
+        "    * Cluster Routing Time    : {:.3} ms ({:.2} lookups/sec)",
+        cluster_elapsed.as_secs_f64() * 1000.0,
+        CLUSTER_KEY_COUNT as f64 / cluster_elapsed.as_secs_f64()
+    );
     cluster::set_cluster_enabled(false);
     println!("    [PASSED] Cluster routing confirmed: 100% lock-free instant redirects.");
 
     // -------------------------------------------------------------------------
     // PILLAR 3: SECURE THROUGHPUT (100,000 REQUESTS OVER RUSTLS)
     // -------------------------------------------------------------------------
-    println!("\n>>> [Pillar 3/4] Running Secure Throughput Benchmark (100,000 Requests over Rustls)...");
-    let (server_cfg, client_cfg) = security::create_test_tls_pair().expect("TLS pair generation must succeed");
+    println!(
+        "\n>>> [Pillar 3/4] Running Secure Throughput Benchmark (100,000 Requests over Rustls)..."
+    );
+    let (server_cfg, client_cfg) =
+        security::create_test_tls_pair().expect("TLS pair generation must succeed");
     let server_name = "localhost".try_into().unwrap();
-    let mut client_conn = rustls::ClientConnection::new(client_cfg, server_name).expect("ClientConnection creation");
-    let mut server_conn = rustls::ServerConnection::new(server_cfg).expect("ServerConnection creation");
+    let mut client_conn =
+        rustls::ClientConnection::new(client_cfg, server_name).expect("ClientConnection creation");
+    let mut server_conn =
+        rustls::ServerConnection::new(server_cfg).expect("ServerConnection creation");
 
     // Perform non-blocking TLS 1.3 handshake natively on executor
     loop {
@@ -337,11 +358,20 @@ fn test_enterprise_certification_suite() {
     let tls_throughput = TLS_REQUEST_COUNT as f64 / tls_total_duration.as_secs_f64();
 
     println!("    * Completed TLS Requests  : {}", TLS_REQUEST_COUNT);
-    println!("    * Wall Clock Elapsed      : {:.3} s", tls_total_duration.as_secs_f64());
-    println!("    * TLS Throughput          : {:.2} req/sec", tls_throughput);
+    println!(
+        "    * Wall Clock Elapsed      : {:.3} s",
+        tls_total_duration.as_secs_f64()
+    );
+    println!(
+        "    * TLS Throughput          : {:.2} req/sec",
+        tls_throughput
+    );
     println!("    * P50 Latency             : {:.3} µs", p50_micros);
     println!("    * P90 Latency             : {:.3} µs", p90_micros);
-    println!("    * P99 Latency (SLA)       : {:.3} µs  [Target: < {:.1} µs]", p99_micros, P99_TLS_LATENCY_THRESHOLD_MICROS);
+    println!(
+        "    * P99 Latency (SLA)       : {:.3} µs  [Target: < {:.1} µs]",
+        p99_micros, P99_TLS_LATENCY_THRESHOLD_MICROS
+    );
     println!("    * P99.9 Latency           : {:.3} µs", p999_micros);
     println!("    * Max Latency             : {:.3} µs", max_micros);
 
@@ -363,18 +393,25 @@ fn test_enterprise_certification_suite() {
     repl_hub.register_replica(replica_id, sync_tx);
     repl_hub.mark_replica_online(replica_id);
 
-    let sync_cmd: Rc<[u8]> = Rc::from(&b"*3\r\n$3\r\nSET\r\n$10\r\nrepl_audit\r\n$16\r\nenterprise_value\r\n"[..]);
+    let sync_cmd: Rc<[u8]> =
+        Rc::from(&b"*3\r\n$3\r\nSET\r\n$10\r\nrepl_audit\r\n$16\r\nenterprise_value\r\n"[..]);
 
     let sync_start = Instant::now();
     repl_hub.record_and_broadcast(sync_cmd.clone());
 
     let received_chunk = futures_lite::future::block_on(async {
-        sync_rx.recv().await.expect("Replica must receive backlog chunk")
+        sync_rx
+            .recv()
+            .await
+            .expect("Replica must receive backlog chunk")
     });
     let sync_elapsed_micros = sync_start.elapsed().as_nanos() as f64 / 1_000.0;
 
     println!("    * Replicated Command Size : {} bytes", sync_cmd.len());
-    println!("    * Sync Receipt Latency    : {:.3} µs  [Target: < {:.1} µs]", sync_elapsed_micros, REPLICATION_SYNC_THRESHOLD_MICROS);
+    println!(
+        "    * Sync Receipt Latency    : {:.3} µs  [Target: < {:.1} µs]",
+        sync_elapsed_micros, REPLICATION_SYNC_THRESHOLD_MICROS
+    );
     assert_eq!(&received_chunk[..], &sync_cmd[..]);
     assert!(
         sync_elapsed_micros < REPLICATION_SYNC_THRESHOLD_MICROS,
@@ -389,18 +426,28 @@ fn test_enterprise_certification_suite() {
     // -------------------------------------------------------------------------
     let final_rss_bytes = get_resident_memory_bytes();
     let final_rss_mb = final_rss_bytes as f64 / (1024.0 * 1024.0);
-    let delta_rss_mb = (final_rss_bytes.saturating_sub(initial_rss_bytes)) as f64 / (1024.0 * 1024.0);
+    let delta_rss_mb =
+        (final_rss_bytes.saturating_sub(initial_rss_bytes)) as f64 / (1024.0 * 1024.0);
 
     println!("\n--------------------------------------------------------------------------------");
     println!("                     ENTERPRISE CERTIFICATION REPORT CARD                       ");
     println!("--------------------------------------------------------------------------------");
     println!(" [1] Eviction Audit (LRU)     : PASSED (Synchronous eviction without blocking)");
     println!(" [2] Cluster Lock-Free Routing: PASSED (Instant -MOVED & -ASK redirects)");
-    println!(" [3] Secure Rustls Layer      : PASSED (100,000 reqs, P99 = {:.3} µs < 5.0 ms)", p99_micros);
-    println!(" [4] Replication Sync         : PASSED (Streaming delivery in {:.3} µs < 1.0 ms)", sync_elapsed_micros);
+    println!(
+        " [3] Secure Rustls Layer      : PASSED (100,000 reqs, P99 = {:.3} µs < 5.0 ms)",
+        p99_micros
+    );
+    println!(
+        " [4] Replication Sync         : PASSED (Streaming delivery in {:.3} µs < 1.0 ms)",
+        sync_elapsed_micros
+    );
     println!(" [5] Initial Process RSS      : {:.2} MB", initial_rss_mb);
     println!(" [6] Final Process RSS        : {:.2} MB", final_rss_mb);
-    println!(" [7] Memory Delta (RSS Net)   : {:.2} MB  [Threshold: < {:.2} MB]", delta_rss_mb, MAX_ALLOWED_RSS_DELTA_MB);
+    println!(
+        " [7] Memory Delta (RSS Net)   : {:.2} MB  [Threshold: < {:.2} MB]",
+        delta_rss_mb, MAX_ALLOWED_RSS_DELTA_MB
+    );
     println!("================================================================================");
     println!("\n[LIVE PROOF CONFIRMED] ZERO PANICS, ZERO DROPPED REQUESTS, ZERO MEMORY LEAKS!");
 

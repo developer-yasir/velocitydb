@@ -108,7 +108,10 @@ impl<'a> ArrayIter<'a> {
     /// Creates a new `ArrayIter` over the serialized element bytes.
     #[inline]
     pub const fn new(data: &'a [u8], count: usize) -> Self {
-        Self { data, remaining: count }
+        Self {
+            data,
+            remaining: count,
+        }
     }
 
     /// Number of remaining elements in the array.
@@ -325,6 +328,11 @@ fn parse_bulk_string(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
         return Err(ParseError::NegativeLength);
     }
 
+    const MAX_BULK_LEN: i64 = 512 * 1024 * 1024;
+    if len > MAX_BULK_LEN {
+        return Err(ParseError::InvalidFormat);
+    }
+
     let ulen = len as usize;
     let data_start = header_len;
     let data_end = match data_start.checked_add(ulen) {
@@ -365,6 +373,11 @@ fn parse_array(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
 
     if count_i64 < -1 {
         return Err(ParseError::NegativeLength);
+    }
+
+    const MAX_ARRAY_LEN: i64 = 1_048_576;
+    if count_i64 > MAX_ARRAY_LEN {
+        return Err(ParseError::InvalidFormat);
     }
 
     let count = count_i64 as usize;
@@ -536,25 +549,13 @@ pub enum Command<'a> {
         val: &'a [u8],
     },
     /// HGET key field
-    HGet {
-        key: &'a [u8],
-        field: &'a [u8],
-    },
+    HGet { key: &'a [u8], field: &'a [u8] },
     /// HDEL key field
-    HDel {
-        key: &'a [u8],
-        field: &'a [u8],
-    },
+    HDel { key: &'a [u8], field: &'a [u8] },
     /// LPUSH key value
-    LPush {
-        key: &'a [u8],
-        val: &'a [u8],
-    },
+    LPush { key: &'a [u8], val: &'a [u8] },
     /// RPUSH key value
-    RPush {
-        key: &'a [u8],
-        val: &'a [u8],
-    },
+    RPush { key: &'a [u8], val: &'a [u8] },
     /// LPOP key
     LPop(&'a [u8]),
     /// RPOP key
@@ -566,17 +567,11 @@ pub enum Command<'a> {
         member: &'a [u8],
     },
     /// ZSCORE key member
-    ZScore {
-        key: &'a [u8],
-        member: &'a [u8],
-    },
+    ZScore { key: &'a [u8], member: &'a [u8] },
     /// COMMAND discovery
     Command,
     /// PSYNC <replid> <offset>
-    PSync {
-        replid: &'a [u8],
-        offset: i64,
-    },
+    PSync { replid: &'a [u8], offset: i64 },
     /// SYNC full resynchronization
     Sync,
     /// REPLCONF <subcommands...>
@@ -598,10 +593,7 @@ pub enum Command<'a> {
         value: u8,
     },
     /// GETBIT key offset
-    GetBit {
-        key: &'a [u8],
-        offset: usize,
-    },
+    GetBit { key: &'a [u8], offset: usize },
     /// BITCOUNT key [start end]
     BitCount {
         key: &'a [u8],
@@ -854,7 +846,11 @@ pub fn parse_command<'a>(frame: RespFrame<'a>) -> Command<'a> {
             Ok(v) if v == 0 || v == 1 => v as u8,
             _ => return Command::WrongArgs("setbit"),
         };
-        Command::SetBit { key, offset, value: val }
+        Command::SetBit {
+            key,
+            offset,
+            value: val,
+        }
     } else if cmd.eq_ignore_ascii_case(b"GETBIT") {
         let key = match args.next() {
             Some(k) => k,
@@ -874,8 +870,14 @@ pub fn parse_command<'a>(frame: RespFrame<'a>) -> Command<'a> {
             Some(k) => k,
             None => return Command::WrongArgs("bitcount"),
         };
-        let start = args.next().and_then(|b| parse_i64(b).ok()).map(|v| v as isize);
-        let end = args.next().and_then(|b| parse_i64(b).ok()).map(|v| v as isize);
+        let start = args
+            .next()
+            .and_then(|b| parse_i64(b).ok())
+            .map(|v| v as isize);
+        let end = args
+            .next()
+            .and_then(|b| parse_i64(b).ok())
+            .map(|v| v as isize);
         Command::BitCount { key, start, end }
     } else if cmd.eq_ignore_ascii_case(b"XADD") {
         let key = match args.next() {
@@ -1236,7 +1238,10 @@ mod tests {
         let input = b"PING\r\n+OK\r\n:42\r\n";
         let mut iter = parse_pipeline(input);
 
-        assert_eq!(iter.next(), Some(Ok(RespFrame::Inline(InlineIter::new(b"PING")))));
+        assert_eq!(
+            iter.next(),
+            Some(Ok(RespFrame::Inline(InlineIter::new(b"PING"))))
+        );
         assert_eq!(iter.next(), Some(Ok(RespFrame::SimpleString(b"OK"))));
         assert_eq!(iter.next(), Some(Ok(RespFrame::Integer(42))));
         assert_eq!(iter.next(), None);
@@ -1249,7 +1254,10 @@ mod tests {
         let input = b"PING\r\n+OK\r\n:incomplete";
         let mut iter = parse_pipeline(input);
 
-        assert_eq!(iter.next(), Some(Ok(RespFrame::Inline(InlineIter::new(b"PING")))));
+        assert_eq!(
+            iter.next(),
+            Some(Ok(RespFrame::Inline(InlineIter::new(b"PING"))))
+        );
         assert_eq!(iter.next(), Some(Ok(RespFrame::SimpleString(b"OK"))));
         assert_eq!(iter.next(), Some(Err(ParseError::Incomplete)));
         assert_eq!(iter.next(), None);
@@ -1285,7 +1293,8 @@ mod tests {
         assert_eq!(parse_command(f5), Command::Unsubscribe(vec![]));
 
         // PUBLISH
-        let (f6, _) = parse(b"*3\r\n$7\r\nPUBLISH\r\n$4\r\nnews\r\n$12\r\nbreaking: ok\r\n").unwrap();
+        let (f6, _) =
+            parse(b"*3\r\n$7\r\nPUBLISH\r\n$4\r\nnews\r\n$12\r\nbreaking: ok\r\n").unwrap();
         assert_eq!(
             parse_command(f6),
             Command::Publish {

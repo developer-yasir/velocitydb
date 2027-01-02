@@ -1,21 +1,18 @@
-# Veldis v2.0.0
+# Veldis v2.1.0
 
-> Multi-core Redis-compatible (RESP2/RESP3) in-memory database + embedded Lua 5.4 + HNSW AI Vector Search written in Rust (`tokio` epoll + `SO_REUSEPORT` default + optional `glommio` `io_uring`, 256 `parking_lot` shards, `mimalloc`, 16-stripe AOF + `BGREWRITEAOF`, CRC32 binary `.vdb` snapshots, TLS/mTLS + dynamic ACLs, Prometheus `/metrics`, and Next.js Studio UI).
+> Production-hardened, multi-core Redis-compatible (RESP2/RESP3) in-memory database + embedded Lua 5.4 + persistent HNSW AI Vector Search written in Rust (`tokio` epoll + `SO_REUSEPORT` default + optional `glommio` `io_uring`, 256 `parking_lot` shards, `mimalloc`, full AOF durability + absolute `PXAT` TTLs + atomic `BGREWRITEAOF`, CRC32 `VELDIS03` snapshots, PBKDF2-HMAC-SHA256 ACLs, TLS 1.3 / mTLS, real TCP `REPLICAOF` / `PSYNC`, cross-thread 16,384-slot Cluster, genuine Prometheus `/metrics`, and Veldis Studio UI).
 
 - Repository: https://github.com/developer-yasir/veldis
 - License: Apache-2.0 (`LICENSE`; enterprise support in `COMMERCIAL.md`)
 - Pre-built Linux x86_64 Binary: https://github.com/developer-yasir/veldis/releases/download/latest/veldis-linux-x86_64.tar.gz
 - Docker Images: `ghcr.io/developer-yasir/veldis:latest`, `ghcr.io/developer-yasir/veldis-studio:latest`
 
-## Verified Head-to-Head Benchmark vs Redis 7.0.15 (Veldis v2.0.0, 4-vCPU Linux VM, `redis-benchmark 7.0.15 -r 100000`)
-- `SET -c 50 -n 100000 -P 1`: Veldis AOF 123,305 RPS (P50 0.215 ms) / RAM 98,328 RPS vs Redis 118,906 RPS (P50 0.215 ms)
-- `GET -c 50 -n 100000 -P 1`: Veldis AOF 127,065 RPS (P50 0.207 ms) / RAM 123,762 RPS vs Redis 118,765 RPS (P50 0.207 ms)
-- `SET --threads 4 -c 50 -n 100000 -P 1`: Veldis RAM 132,979 RPS (P50 0.271 ms) / AOF 132,802 RPS vs Redis 99,701 RPS (P50 0.383 ms)
-- `GET --threads 4 -c 50 -n 100000 -P 1`: Veldis RAM 133,156 RPS (P50 0.231 ms) / AOF 133,156 RPS vs Redis 99,900 RPS (P50 0.367 ms)
-- `SET -c 50 -n 500000 -P 16`: Veldis AOF 1,385,042 RPS (P50 0.303 ms) / RAM 1,312,336 RPS vs Redis 1,070,664 RPS (P50 0.663 ms)
-- `GET -c 50 -n 500000 -P 16`: Veldis RAM 1,392,758 RPS (P50 0.335 ms) / AOF 1,269,036 RPS vs Redis 1,152,074 RPS (P50 0.615 ms)
-- `SET -c 150 -n 1000000 -P 50`: Veldis RAM 3,649,635 RPS (P50 1.511 ms) / AOF 2,212,390 RPS (P50 1.911 ms) vs Redis 1,369,863 RPS (P50 5.103 ms)
-- `GET -c 150 -n 1000000 -P 50`: Veldis RAM 3,436,426 RPS (P50 1.391 ms) / AOF 3,278,689 RPS (P50 1.431 ms) vs Redis 1,474,926 RPS (P50 4.535 ms)
+## Verified Head-to-Head Benchmark vs Redis 7.0.15 (Veldis v2.1.0, 4-vCPU Xeon Platinum 8581C, `redis-benchmark 7.0.15 -d 64 -r 100000`)
+- `SET -c 50 -n 500000 -P 16 -d 64`: Veldis RAM **1,672,241 req/s** (P50 `0.279 ms`) / AOF **1,661,130 req/s** vs Redis RAM `593,824 req/s` (P50 `1.247 ms`)
+- `GET -c 50 -n 500000 -P 16 -d 64`: Veldis RAM **1,131,222 req/s** / AOF **1,355,014 req/s** vs Redis RAM `706,215 req/s`
+- `SET -c 150 -n 1000000 -P 50 -d 64`: Veldis RAM **3,134,796 req/s** (P50 `2.231 ms`) / AOF **1,683,502 req/s** vs Redis RAM `703,730 req/s` (P50 `10.231 ms`) / AOF `571,755 req/s`
+- `GET -c 150 -n 1000000 -P 50 -d 64`: Veldis RAM **3,484,321 req/s** (P50 `1.855 ms`) / AOF **3,184,713 req/s** vs Redis RAM `903,342 req/s` (P50 `7.863 ms`) / AOF `865,052 req/s`
+- `SET/GET --threads 4 -c 50 -n 100000 -P 1 -d 64`: Veldis RAM **133,156 / 132,626 req/s** vs Redis `99,800 / 132,979 req/s`
 
 ## Contact
 - Author: Yasir Saleem (engyasirkhan383@gmail.com)

@@ -1,9 +1,12 @@
-use crate::db::{key_slot, LocalCache};
+use crate::db::{key_slot, LocalCache, SharedCache};
 use crate::network::BatchWriter;
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
-use std::cell::RefCell;
+#[cfg(not(test))]
+use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
+#[cfg(not(test))]
+use std::sync::OnceLock;
 
 /// Total number of hash slots in Veldis Cluster (matching Redis Cluster specification).
 pub const TOTAL_SLOTS: usize = 16384;
@@ -244,7 +247,13 @@ impl ClusterTopology {
             slot_owners.push(None);
         }
 
-        let myself = ClusterNode::new(my_id.clone(), ip.to_string(), port, bus_port, NodeRole::Master);
+        let myself = ClusterNode::new(
+            my_id.clone(),
+            ip.to_string(),
+            port,
+            bus_port,
+            NodeRole::Master,
+        );
         let mut nodes = HashMap::new();
         nodes.insert(my_id.clone(), myself);
 
@@ -313,7 +322,8 @@ impl ClusterTopology {
     pub fn set_slot_migrating(&mut self, slot: u16, target_node_id: &str) {
         if (slot as usize) < TOTAL_SLOTS {
             self.importing_slots.remove(&slot);
-            self.migrating_slots.insert(slot, target_node_id.to_string());
+            self.migrating_slots
+                .insert(slot, target_node_id.to_string());
         }
     }
 
@@ -321,7 +331,8 @@ impl ClusterTopology {
     pub fn set_slot_importing(&mut self, slot: u16, source_node_id: &str) {
         if (slot as usize) < TOTAL_SLOTS {
             self.migrating_slots.remove(&slot);
-            self.importing_slots.insert(slot, source_node_id.to_string());
+            self.importing_slots
+                .insert(slot, source_node_id.to_string());
         }
     }
 
@@ -335,7 +346,13 @@ impl ClusterTopology {
     pub fn meet_peer(&mut self, ip: &str, port: u16, bus_port: u16) -> String {
         let peer_id = generate_node_id(ip, port, 101);
         if !self.nodes.contains_key(&peer_id) {
-            let peer = ClusterNode::new(peer_id.clone(), ip.to_string(), port, bus_port, NodeRole::Master);
+            let peer = ClusterNode::new(
+                peer_id.clone(),
+                ip.to_string(),
+                port,
+                bus_port,
+                NodeRole::Master,
+            );
             self.nodes.insert(peer_id.clone(), peer);
         }
         peer_id
@@ -363,7 +380,12 @@ impl ClusterTopology {
     }
 
     /// Evaluates key routing deterministically with lock-free redirects.
-    pub fn check_key_slot(&self, slot: u16, key_exists_locally: bool, asking: bool) -> RedirectDecision {
+    pub fn check_key_slot(
+        &self,
+        slot: u16,
+        key_exists_locally: bool,
+        asking: bool,
+    ) -> RedirectDecision {
         if !self.enabled {
             return RedirectDecision::Local;
         }
@@ -409,12 +431,24 @@ impl ClusterTopology {
 
         // Ensure myself is emitted first
         if let Some(me) = self.nodes.get(&self.my_id) {
-            append_node_line(&mut out, me, true, &self.migrating_slots, &self.importing_slots);
+            append_node_line(
+                &mut out,
+                me,
+                true,
+                &self.migrating_slots,
+                &self.importing_slots,
+            );
         }
 
         for (id, node) in &self.nodes {
             if id != &self.my_id {
-                append_node_line(&mut out, node, false, &self.migrating_slots, &self.importing_slots);
+                append_node_line(
+                    &mut out,
+                    node,
+                    false,
+                    &self.migrating_slots,
+                    &self.importing_slots,
+                );
             }
         }
 
@@ -501,9 +535,17 @@ impl ClusterTopology {
     /// Formats cluster statistics in standard `CLUSTER INFO` format.
     pub fn format_cluster_info(&self) -> String {
         let assigned = self.slot_owners.iter().filter(|s| s.is_some()).count();
-        let state = if assigned == TOTAL_SLOTS { "ok" } else { "fail" };
+        let state = if assigned == TOTAL_SLOTS {
+            "ok"
+        } else {
+            "fail"
+        };
         let known_nodes = self.nodes.len();
-        let masters = self.nodes.values().filter(|n| n.role == NodeRole::Master).count();
+        let masters = self
+            .nodes
+            .values()
+            .filter(|n| n.role == NodeRole::Master)
+            .count();
 
         format!(
             "cluster_state:{state}\r\n\
@@ -570,55 +612,116 @@ fn append_node_line(
 }
 
 // -----------------------------------------------------------------------------
-// Lock-Free ThreadLocal Topology Cache
+// Global Cross-Thread Topology Cache
 // -----------------------------------------------------------------------------
 
+#[cfg(not(test))]
 static CLUSTER_MODE_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLUSTER_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_TOPOLOGY: std::cell::RefCell<Arc<ClusterTopology>> =
+        std::cell::RefCell::new(Arc::new(ClusterTopology::default()));
+}
 
 /// Fast lock-free check whether cluster mode is currently enabled.
 #[inline]
 pub fn is_cluster_enabled() -> bool {
-    CLUSTER_MODE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(test))]
+    {
+        CLUSTER_MODE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        TEST_CLUSTER_ENABLED.with(|c| c.get())
+    }
 }
 
-thread_local! {
-    static CLUSTER_TOPOLOGY: RefCell<Rc<ClusterTopology>> = RefCell::new(Rc::new(ClusterTopology::default()));
+#[cfg(not(test))]
+static GLOBAL_TOPOLOGY: OnceLock<RwLock<Arc<ClusterTopology>>> = OnceLock::new();
+
+#[cfg(not(test))]
+#[inline]
+fn global_topology_lock() -> &'static RwLock<Arc<ClusterTopology>> {
+    GLOBAL_TOPOLOGY.get_or_init(|| RwLock::new(Arc::new(ClusterTopology::default())))
 }
 
-/// Returns a reference-counted handle to the thread-local cluster topology with ZERO locking.
-pub fn get_topology() -> Rc<ClusterTopology> {
-    CLUSTER_TOPOLOGY.with(|cell| Rc::clone(&*cell.borrow()))
+/// Returns a thread-safe reference-counted handle to the shared cluster topology.
+///
+/// All worker threads (`epoll` and `io_uring`) observe consistent slot ownership,
+/// `ADDSLOTS`, `SETSLOT`, `MEET`, and gossip state across cores.
+pub fn get_topology() -> Arc<ClusterTopology> {
+    #[cfg(not(test))]
+    {
+        Arc::clone(&*global_topology_lock().read())
+    }
+    #[cfg(test)]
+    {
+        TEST_TOPOLOGY.with(|t| Arc::clone(&*t.borrow()))
+    }
 }
 
-/// Updates the thread-local cluster topology atomically within the local core.
+/// Updates the shared cluster topology atomically across all worker threads.
 pub fn update_topology(new_topology: ClusterTopology) {
-    CLUSTER_MODE_ENABLED.store(new_topology.enabled, std::sync::atomic::Ordering::Relaxed);
-    CLUSTER_TOPOLOGY.with(|cell| {
-        *cell.borrow_mut() = Rc::new(new_topology);
-    });
+    #[cfg(not(test))]
+    {
+        CLUSTER_MODE_ENABLED.store(new_topology.enabled, std::sync::atomic::Ordering::Release);
+        *global_topology_lock().write() = Arc::new(new_topology);
+    }
+    #[cfg(test)]
+    {
+        TEST_CLUSTER_ENABLED.with(|c| c.set(new_topology.enabled));
+        TEST_TOPOLOGY.with(|t| {
+            *t.borrow_mut() = Arc::new(new_topology);
+        });
+    }
 }
 
-/// Modifies the thread-local cluster topology with zero cross-thread locking.
+/// Modifies the shared cluster topology atomically across all worker threads.
 pub fn with_topology_mut<F, R>(f: F) -> R
 where
     F: FnOnce(&mut ClusterTopology) -> R,
 {
-    CLUSTER_TOPOLOGY.with(|cell| {
-        let mut top = (**cell.borrow()).clone();
+    #[cfg(not(test))]
+    {
+        let mut guard = global_topology_lock().write();
+        let mut top = (**guard).clone();
         let res = f(&mut top);
-        CLUSTER_MODE_ENABLED.store(top.enabled, std::sync::atomic::Ordering::Relaxed);
-        *cell.borrow_mut() = Rc::new(top);
+        CLUSTER_MODE_ENABLED.store(top.enabled, std::sync::atomic::Ordering::Release);
+        *guard = Arc::new(top);
         res
-    })
+    }
+    #[cfg(test)]
+    {
+        TEST_TOPOLOGY.with(|t| {
+            let mut ref_mut = t.borrow_mut();
+            let mut top = (**ref_mut).clone();
+            let res = f(&mut top);
+            TEST_CLUSTER_ENABLED.with(|c| c.set(top.enabled));
+            *ref_mut = Arc::new(top);
+            res
+        })
+    }
 }
 
-/// Toggles cluster mode on or off in the thread-local state.
+/// Toggles cluster mode on or off globally across all worker threads.
 pub fn set_cluster_enabled(enabled: bool) {
-    CLUSTER_MODE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
-    with_topology_mut(|top| {
-        top.enabled = enabled;
-    });
+    #[cfg(not(test))]
+    {
+        CLUSTER_MODE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+        with_topology_mut(|top| {
+            top.enabled = enabled;
+        });
+    }
+    #[cfg(test)]
+    {
+        TEST_CLUSTER_ENABLED.with(|c| c.set(enabled));
+        with_topology_mut(|top| {
+            top.enabled = enabled;
+        });
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -732,7 +835,8 @@ impl ClusterMsg {
         }
 
         let msg_type = u16::from_be_bytes(bytes[8..10].try_into().map_err(|_| "Invalid type")?);
-        let gossip_count = u16::from_be_bytes(bytes[10..12].try_into().map_err(|_| "Invalid count")?);
+        let gossip_count =
+            u16::from_be_bytes(bytes[10..12].try_into().map_err(|_| "Invalid count")?);
 
         let sender_id = String::from_utf8_lossy(&bytes[12..52]).to_string();
 
@@ -746,11 +850,28 @@ impl ClusterMsg {
         let sender_ip = String::from_utf8_lossy(&ip_raw[..ip_end]).to_string();
 
         let pos = pos + 46;
-        let sender_port = u16::from_be_bytes(bytes[pos..pos + 2].try_into().map_err(|_| "Invalid port")?);
-        let sender_bus_port = u16::from_be_bytes(bytes[pos + 2..pos + 4].try_into().map_err(|_| "Invalid bus port")?);
-        let flags = u16::from_be_bytes(bytes[pos + 4..pos + 6].try_into().map_err(|_| "Invalid flags")?);
-        let current_epoch = u64::from_be_bytes(bytes[pos + 6..pos + 14].try_into().map_err(|_| "Invalid current epoch")?);
-        let config_epoch = u64::from_be_bytes(bytes[pos + 14..pos + 22].try_into().map_err(|_| "Invalid config epoch")?);
+        let sender_port =
+            u16::from_be_bytes(bytes[pos..pos + 2].try_into().map_err(|_| "Invalid port")?);
+        let sender_bus_port = u16::from_be_bytes(
+            bytes[pos + 2..pos + 4]
+                .try_into()
+                .map_err(|_| "Invalid bus port")?,
+        );
+        let flags = u16::from_be_bytes(
+            bytes[pos + 4..pos + 6]
+                .try_into()
+                .map_err(|_| "Invalid flags")?,
+        );
+        let current_epoch = u64::from_be_bytes(
+            bytes[pos + 6..pos + 14]
+                .try_into()
+                .map_err(|_| "Invalid current epoch")?,
+        );
+        let config_epoch = u64::from_be_bytes(
+            bytes[pos + 14..pos + 22]
+                .try_into()
+                .map_err(|_| "Invalid config epoch")?,
+        );
 
         let mut offset = header_size;
         let entry_size = 40 + 4 + 4 + 46 + 2 + 2 + 2 + 8;
@@ -761,17 +882,41 @@ impl ClusterMsg {
                 break;
             }
             let gid = String::from_utf8_lossy(&bytes[offset..offset + 40]).to_string();
-            let ping_sent = u32::from_be_bytes(bytes[offset + 40..offset + 44].try_into().map_err(|_| "Gossip ping_sent")?);
-            let pong_recv = u32::from_be_bytes(bytes[offset + 44..offset + 48].try_into().map_err(|_| "Gossip pong_recv")?);
+            let ping_sent = u32::from_be_bytes(
+                bytes[offset + 40..offset + 44]
+                    .try_into()
+                    .map_err(|_| "Gossip ping_sent")?,
+            );
+            let pong_recv = u32::from_be_bytes(
+                bytes[offset + 44..offset + 48]
+                    .try_into()
+                    .map_err(|_| "Gossip pong_recv")?,
+            );
 
             let gip_raw = &bytes[offset + 48..offset + 94];
             let gip_end = gip_raw.iter().position(|&b| b == 0).unwrap_or(46);
             let gip = String::from_utf8_lossy(&gip_raw[..gip_end]).to_string();
 
-            let gport = u16::from_be_bytes(bytes[offset + 94..offset + 96].try_into().map_err(|_| "Gossip port")?);
-            let gbus_port = u16::from_be_bytes(bytes[offset + 96..offset + 98].try_into().map_err(|_| "Gossip bus_port")?);
-            let gflags = u16::from_be_bytes(bytes[offset + 98..offset + 100].try_into().map_err(|_| "Gossip flags")?);
-            let gepoch = u64::from_be_bytes(bytes[offset + 100..offset + 108].try_into().map_err(|_| "Gossip epoch")?);
+            let gport = u16::from_be_bytes(
+                bytes[offset + 94..offset + 96]
+                    .try_into()
+                    .map_err(|_| "Gossip port")?,
+            );
+            let gbus_port = u16::from_be_bytes(
+                bytes[offset + 96..offset + 98]
+                    .try_into()
+                    .map_err(|_| "Gossip bus_port")?,
+            );
+            let gflags = u16::from_be_bytes(
+                bytes[offset + 98..offset + 100]
+                    .try_into()
+                    .map_err(|_| "Gossip flags")?,
+            );
+            let gepoch = u64::from_be_bytes(
+                bytes[offset + 100..offset + 108]
+                    .try_into()
+                    .map_err(|_| "Gossip epoch")?,
+            );
 
             gossip.push(ClusterGossipEntry {
                 node_id: gid,
@@ -1008,10 +1153,14 @@ pub async fn handle_cluster_command<W: AsyncWriteExt + Unpin>(
                     let count = cache.count_keys_in_slot(slot_num);
                     batch_writer.write_integer(count as i64).await?;
                 } else {
-                    batch_writer.write_slice(b"-ERR Invalid slot number\r\n").await?;
+                    batch_writer
+                        .write_slice(b"-ERR Invalid slot number\r\n")
+                        .await?;
                 }
             } else {
-                batch_writer.write_slice(b"-ERR Invalid slot number\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR Invalid slot number\r\n")
+                    .await?;
             }
         } else {
             batch_writer
@@ -1035,7 +1184,9 @@ pub async fn handle_cluster_command<W: AsyncWriteExt + Unpin>(
             }
         }
         if err || slots.is_empty() {
-            batch_writer.write_slice(b"-ERR Slot out of range or invalid\r\n").await?;
+            batch_writer
+                .write_slice(b"-ERR Slot out of range or invalid\r\n")
+                .await?;
         } else {
             with_topology_mut(|top| {
                 top.add_slots(&slots);
@@ -1059,7 +1210,9 @@ pub async fn handle_cluster_command<W: AsyncWriteExt + Unpin>(
             }
         }
         if err || slots.is_empty() {
-            batch_writer.write_slice(b"-ERR Slot out of range or invalid\r\n").await?;
+            batch_writer
+                .write_slice(b"-ERR Slot out of range or invalid\r\n")
+                .await?;
         } else {
             with_topology_mut(|top| {
                 top.del_slots(&slots);
@@ -1067,10 +1220,15 @@ pub async fn handle_cluster_command<W: AsyncWriteExt + Unpin>(
             batch_writer.write_slice(b"+OK\r\n").await?;
         }
     } else if subcmd.eq_ignore_ascii_case(b"SETSLOT") {
-        let slot = match args.next().and_then(|s| std::str::from_utf8(s).ok()?.parse::<u16>().ok()) {
+        let slot = match args
+            .next()
+            .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u16>().ok())
+        {
             Some(s) if (s as usize) < TOTAL_SLOTS => s,
             _ => {
-                batch_writer.write_slice(b"-ERR Invalid slot number\r\n").await?;
+                batch_writer
+                    .write_slice(b"-ERR Invalid slot number\r\n")
+                    .await?;
                 return Ok(());
             }
         };
@@ -1138,7 +1296,10 @@ pub async fn handle_cluster_command<W: AsyncWriteExt + Unpin>(
                 return Ok(());
             }
         };
-        let port = match args.next().and_then(|s| std::str::from_utf8(s).ok()?.parse::<u16>().ok()) {
+        let port = match args
+            .next()
+            .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u16>().ok())
+        {
             Some(p) => p,
             None => {
                 batch_writer.write_slice(b"-ERR Invalid port\r\n").await?;
@@ -1150,6 +1311,21 @@ pub async fn handle_cluster_command<W: AsyncWriteExt + Unpin>(
             top.meet_peer(&ip, port, bus_port);
         });
         batch_writer.write_slice(b"+OK\r\n").await?;
+    } else if subcmd.eq_ignore_ascii_case(b"FLUSHSLOTS") {
+        with_topology_mut(|top| {
+            let my_id = top.my_id.clone();
+            for owner in top.slot_owners.iter_mut().take(TOTAL_SLOTS) {
+                if owner.as_deref() == Some(my_id.as_str()) {
+                    *owner = None;
+                }
+            }
+            if let Some(me) = top.nodes.get_mut(&my_id) {
+                me.slots = SlotBitmap::new();
+            }
+            top.migrating_slots.clear();
+            top.importing_slots.clear();
+        });
+        batch_writer.write_slice(b"+OK\r\n").await?;
     } else {
         batch_writer
             .write_slice(b"-ERR Unknown CLUSTER subcommand\r\n")
@@ -1157,6 +1333,199 @@ pub async fn handle_cluster_command<W: AsyncWriteExt + Unpin>(
     }
 
     Ok(())
+}
+
+/// Executes `CLUSTER <subcommand>` against the global shared topology and [`SharedCache`].
+///
+/// Returns raw RESP bytes for both `epoll` and shared `io_uring` connection handlers.
+pub fn execute_cluster_subcommand_shared(args: &[&[u8]], cache: &SharedCache) -> Vec<u8> {
+    let Some(subcmd) = args.first().copied() else {
+        return b"-ERR wrong number of arguments for 'cluster' command\r\n".to_vec();
+    };
+
+    if subcmd.eq_ignore_ascii_case(b"NODES") {
+        let formatted = get_topology().format_cluster_nodes();
+        let mut out = format!("${}\r\n", formatted.len()).into_bytes();
+        out.extend_from_slice(formatted.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    } else if subcmd.eq_ignore_ascii_case(b"SLOTS") {
+        get_topology().format_cluster_slots_resp()
+    } else if subcmd.eq_ignore_ascii_case(b"INFO") {
+        let formatted = get_topology().format_cluster_info();
+        let mut out = format!("${}\r\n", formatted.len()).into_bytes();
+        out.extend_from_slice(formatted.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    } else if subcmd.eq_ignore_ascii_case(b"MYID") {
+        let id = get_topology().my_id.clone();
+        let mut out = format!("${}\r\n", id.len()).into_bytes();
+        out.extend_from_slice(id.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    } else if subcmd.eq_ignore_ascii_case(b"KEYSLOT") {
+        let Some(key) = args.get(1).copied() else {
+            return b"-ERR wrong number of arguments for 'cluster|keyslot'\r\n".to_vec();
+        };
+        let slot = key_slot(key);
+        format!(":{slot}\r\n").into_bytes()
+    } else if subcmd.eq_ignore_ascii_case(b"COUNTKEYSINSLOT") {
+        let Some(slot_b) = args.get(1).copied() else {
+            return b"-ERR wrong number of arguments for 'cluster|countkeysinslot'\r\n".to_vec();
+        };
+        match std::str::from_utf8(slot_b)
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            Some(slot) if (slot as usize) < TOTAL_SLOTS => {
+                let count = cache.count_keys_in_slot(slot);
+                format!(":{count}\r\n").into_bytes()
+            }
+            _ => b"-ERR Invalid slot number\r\n".to_vec(),
+        }
+    } else if subcmd.eq_ignore_ascii_case(b"GETKEYSINSLOT") {
+        if args.len() < 3 {
+            return b"-ERR wrong number of arguments for 'cluster|getkeysinslot'\r\n".to_vec();
+        }
+        let Ok(slot) = std::str::from_utf8(args[1]).unwrap_or("").parse::<u16>() else {
+            return b"-ERR Invalid slot number\r\n".to_vec();
+        };
+        if (slot as usize) >= TOTAL_SLOTS {
+            return b"-ERR Invalid slot number\r\n".to_vec();
+        }
+        let Ok(count) = std::str::from_utf8(args[2]).unwrap_or("").parse::<usize>() else {
+            return b"-ERR value is not an integer or out of range\r\n".to_vec();
+        };
+        let keys = cache.get_keys_in_slot(slot, count);
+        let mut out = format!("*{}\r\n", keys.len()).into_bytes();
+        for k in keys {
+            out.extend_from_slice(format!("${}\r\n", k.len()).as_bytes());
+            out.extend_from_slice(&k);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    } else if subcmd.eq_ignore_ascii_case(b"ADDSLOTS") {
+        if args.len() < 2 {
+            return b"-ERR wrong number of arguments for 'cluster|addslots'\r\n".to_vec();
+        }
+        let mut slots = Vec::with_capacity(args.len() - 1);
+        for arg in &args[1..] {
+            match std::str::from_utf8(arg)
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+            {
+                Some(s) if (s as usize) < TOTAL_SLOTS => slots.push(s),
+                _ => return b"-ERR Slot out of range or invalid\r\n".to_vec(),
+            }
+        }
+        with_topology_mut(|top| {
+            top.add_slots(&slots);
+        });
+        b"+OK\r\n".to_vec()
+    } else if subcmd.eq_ignore_ascii_case(b"DELSLOTS") {
+        if args.len() < 2 {
+            return b"-ERR wrong number of arguments for 'cluster|delslots'\r\n".to_vec();
+        }
+        let mut slots = Vec::with_capacity(args.len() - 1);
+        for arg in &args[1..] {
+            match std::str::from_utf8(arg)
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+            {
+                Some(s) if (s as usize) < TOTAL_SLOTS => slots.push(s),
+                _ => return b"-ERR Slot out of range or invalid\r\n".to_vec(),
+            }
+        }
+        with_topology_mut(|top| {
+            top.del_slots(&slots);
+        });
+        b"+OK\r\n".to_vec()
+    } else if subcmd.eq_ignore_ascii_case(b"SETSLOT") {
+        if args.len() < 3 {
+            return b"-ERR wrong number of arguments for 'cluster|setslot'\r\n".to_vec();
+        }
+        let Some(slot) = std::str::from_utf8(args[1])
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&s| (s as usize) < TOTAL_SLOTS)
+        else {
+            return b"-ERR Invalid slot number\r\n".to_vec();
+        };
+        let action = args[2];
+        if action.eq_ignore_ascii_case(b"NODE") {
+            let Some(node_b) = args.get(3).copied() else {
+                return b"-ERR wrong number of arguments for 'cluster|setslot'\r\n".to_vec();
+            };
+            let node_id = String::from_utf8_lossy(node_b).into_owned();
+            with_topology_mut(|top| top.set_slot_node(slot, &node_id));
+            b"+OK\r\n".to_vec()
+        } else if action.eq_ignore_ascii_case(b"MIGRATING") {
+            let Some(target_b) = args.get(3).copied() else {
+                return b"-ERR wrong number of arguments for 'cluster|setslot'\r\n".to_vec();
+            };
+            let target = String::from_utf8_lossy(target_b).into_owned();
+            with_topology_mut(|top| top.set_slot_migrating(slot, &target));
+            b"+OK\r\n".to_vec()
+        } else if action.eq_ignore_ascii_case(b"IMPORTING") {
+            let Some(src_b) = args.get(3).copied() else {
+                return b"-ERR wrong number of arguments for 'cluster|setslot'\r\n".to_vec();
+            };
+            let src = String::from_utf8_lossy(src_b).into_owned();
+            with_topology_mut(|top| top.set_slot_importing(slot, &src));
+            b"+OK\r\n".to_vec()
+        } else if action.eq_ignore_ascii_case(b"STABLE") {
+            with_topology_mut(|top| top.set_slot_stable(slot));
+            b"+OK\r\n".to_vec()
+        } else {
+            b"-ERR Invalid CLUSTER SETSLOT subcommand\r\n".to_vec()
+        }
+    } else if subcmd.eq_ignore_ascii_case(b"MEET") {
+        if args.len() < 3 {
+            return b"-ERR wrong number of arguments for 'cluster|meet'\r\n".to_vec();
+        }
+        let Ok(ip) = std::str::from_utf8(args[1]) else {
+            return b"-ERR Invalid IP\r\n".to_vec();
+        };
+        let Ok(port) = std::str::from_utf8(args[2]).unwrap_or("").parse::<u16>() else {
+            return b"-ERR Invalid port\r\n".to_vec();
+        };
+        let bus_port = port.saturating_add(CLUSTER_BUS_PORT_OFFSET);
+        with_topology_mut(|top| {
+            top.meet_peer(ip, port, bus_port);
+        });
+        b"+OK\r\n".to_vec()
+    } else if subcmd.eq_ignore_ascii_case(b"FLUSHSLOTS") {
+        with_topology_mut(|top| {
+            let my_id = top.my_id.clone();
+            for owner in top.slot_owners.iter_mut().take(TOTAL_SLOTS) {
+                if owner.as_deref() == Some(my_id.as_str()) {
+                    *owner = None;
+                }
+            }
+            if let Some(me) = top.nodes.get_mut(&my_id) {
+                me.slots = SlotBitmap::new();
+            }
+            top.migrating_slots.clear();
+            top.importing_slots.clear();
+        });
+        b"+OK\r\n".to_vec()
+    } else if subcmd.eq_ignore_ascii_case(b"RESET") {
+        let hard = args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"HARD"));
+        with_topology_mut(|top| {
+            let enabled = top.enabled;
+            let ip = top.my_ip.clone();
+            let port = top.my_port;
+            let mut reset = ClusterTopology::new(&ip, port);
+            reset.enabled = enabled;
+            *top = reset;
+        });
+        if hard {
+            cache.clear();
+        }
+        b"+OK\r\n".to_vec()
+    } else {
+        b"-ERR Unknown CLUSTER subcommand\r\n".to_vec()
+    }
 }
 
 /// Generates a reproducible 40-character hex node identifier.
@@ -1351,8 +1720,15 @@ mod tests {
             // CLUSTER ADDSLOTS 0 1 2
             let mut out = Cursor::new(Vec::new());
             let mut w = BatchWriter::new(&mut out);
-            let args = vec![b"ADDSLOTS".as_slice(), b"0".as_slice(), b"1".as_slice(), b"2".as_slice()];
-            handle_cluster_command(args.into_iter(), &cache, &mut w).await.unwrap();
+            let args = vec![
+                b"ADDSLOTS".as_slice(),
+                b"0".as_slice(),
+                b"1".as_slice(),
+                b"2".as_slice(),
+            ];
+            handle_cluster_command(args.into_iter(), &cache, &mut w)
+                .await
+                .unwrap();
             w.flush_all().await.unwrap();
             assert_eq!(out.into_inner(), b"+OK\r\n");
 
@@ -1360,7 +1736,9 @@ mod tests {
             let mut out2 = Cursor::new(Vec::new());
             let mut w2 = BatchWriter::new(&mut out2);
             let args2 = vec![b"KEYSLOT".as_slice(), b"{user1}profile".as_slice()];
-            handle_cluster_command(args2.into_iter(), &cache, &mut w2).await.unwrap();
+            handle_cluster_command(args2.into_iter(), &cache, &mut w2)
+                .await
+                .unwrap();
             w2.flush_all().await.unwrap();
             let slot = crate::db::key_slot(b"{user1}profile");
             assert_eq!(out2.into_inner(), format!(":{slot}\r\n").as_bytes());
@@ -1369,7 +1747,9 @@ mod tests {
             let mut out3 = Cursor::new(Vec::new());
             let mut w3 = BatchWriter::new(&mut out3);
             let args3 = vec![b"NODES".as_slice()];
-            handle_cluster_command(args3.into_iter(), &cache, &mut w3).await.unwrap();
+            handle_cluster_command(args3.into_iter(), &cache, &mut w3)
+                .await
+                .unwrap();
             w3.flush_all().await.unwrap();
             let nodes_output = String::from_utf8_lossy(&out3.into_inner()).into_owned();
             assert!(nodes_output.contains("myself,master"));
@@ -1378,7 +1758,9 @@ mod tests {
             let mut out4 = Cursor::new(Vec::new());
             let mut w4 = BatchWriter::new(&mut out4);
             let args4 = vec![b"INFO".as_slice()];
-            handle_cluster_command(args4.into_iter(), &cache, &mut w4).await.unwrap();
+            handle_cluster_command(args4.into_iter(), &cache, &mut w4)
+                .await
+                .unwrap();
             w4.flush_all().await.unwrap();
             let info_output = String::from_utf8_lossy(&out4.into_inner()).into_owned();
             assert!(info_output.contains("cluster_state:"));

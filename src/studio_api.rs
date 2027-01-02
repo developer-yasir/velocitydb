@@ -34,14 +34,56 @@ pub struct TelemetryData {
     pub rps: u64,
     #[serde(default = "default_p50_latency")]
     pub p50_latency_micros: f64,
+    #[serde(default)]
+    pub p95_latency_micros: f64,
     pub p99_latency_micros: f64,
+    #[serde(default)]
+    pub cpu_utilization_percent: Option<f64>,
     pub memory_bytes: usize,
     #[serde(default)]
     pub used_memory_bytes: usize,
+    #[serde(default)]
+    pub peak_memory_bytes: Option<usize>,
     pub max_memory_bytes: usize,
     pub eviction_count: u64,
     pub active_connections: usize,
     pub total_keys: usize,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
+    pub cache_hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub net_rx_bytes: u64,
+    #[serde(default)]
+    pub net_tx_bytes: u64,
+    #[serde(default)]
+    pub net_rx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub net_tx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub aof_enabled: bool,
+    #[serde(default)]
+    pub aof_write_latency_micros: Option<u64>,
+    #[serde(default)]
+    pub aof_write_errors: u64,
+    #[serde(default)]
+    pub replication_role: String,
+    #[serde(default)]
+    pub replication_offset: i64,
+    #[serde(default)]
+    pub replication_lag_bytes: Option<i64>,
+    #[serde(default)]
+    pub vector_indexes: usize,
+    #[serde(default)]
+    pub vector_total_docs: usize,
+    #[serde(default)]
+    pub vector_index_bytes: usize,
+    #[serde(default)]
+    pub vector_searches_total: u64,
+    #[serde(default)]
+    pub vector_search_latency_micros: Option<f64>,
     pub cluster_state: String,
     pub cluster_slots_assigned: u16,
     pub cpu_cores: Vec<CoreTelemetryDto>,
@@ -85,13 +127,34 @@ impl Default for TelemetryData {
             timestamp_ms: now_ms,
             rps: 0,
             p50_latency_micros: 0.0,
+            p95_latency_micros: 0.0,
             p99_latency_micros: 0.0,
+            cpu_utilization_percent: None,
             memory_bytes: 0,
             used_memory_bytes: 0,
+            peak_memory_bytes: None,
             max_memory_bytes: 0,
             eviction_count: 0,
             active_connections: 0,
             total_keys: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_hit_ratio: None,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            net_rx_bytes_per_sec: 0,
+            net_tx_bytes_per_sec: 0,
+            aof_enabled: false,
+            aof_write_latency_micros: None,
+            aof_write_errors: 0,
+            replication_role: "master".to_string(),
+            replication_offset: 0,
+            replication_lag_bytes: None,
+            vector_indexes: 0,
+            vector_total_docs: 0,
+            vector_index_bytes: 0,
+            vector_searches_total: 0,
+            vector_search_latency_micros: None,
             cluster_state: "ok".to_string(),
             cluster_slots_assigned: 16_384,
             cpu_cores,
@@ -216,12 +279,24 @@ impl StudioKeyStore {
     }
 }
 
+/// Tracks previous counter snapshots for delta-rate and `/proc` CPU% telemetry.
+#[derive(Debug, Default)]
+pub struct TelemetrySamplerState {
+    pub prev_total_ops: u64,
+    pub prev_core_ops: Vec<u64>,
+    pub prev_net_rx: u64,
+    pub prev_net_tx: u64,
+    pub prev_proc_jiffies: Option<(u64, u64)>,
+    pub last_sample_time: Option<std::time::Instant>,
+}
+
 /// Shared state injected into Axum route handlers.
 #[derive(Clone)]
 pub struct StudioState {
     pub telemetry: Arc<RwLock<TelemetryData>>,
     pub key_store: Arc<RwLock<StudioKeyStore>>,
     pub engine: Option<crate::network::ServerContext>,
+    pub sampler: Arc<parking_lot::Mutex<TelemetrySamplerState>>,
 }
 
 impl StudioState {
@@ -234,6 +309,7 @@ impl StudioState {
             telemetry,
             key_store,
             engine: None,
+            sampler: Arc::new(parking_lot::Mutex::new(TelemetrySamplerState::default())),
         }
     }
 
@@ -247,6 +323,7 @@ impl StudioState {
             telemetry,
             key_store,
             engine: Some(engine),
+            sampler: Arc::new(parking_lot::Mutex::new(TelemetrySamplerState::default())),
         }
     }
 }
@@ -322,95 +399,259 @@ fn resolve_studio_token() -> Option<String> {
 }
 
 async fn studio_auth_middleware(req: Request<Body>, next: Next) -> Response {
-    let Some(expected) = resolve_studio_token() else {
-        return next.run(req).await;
-    };
-
-    if req.uri().path() == "/api/health" {
+    let path = req.uri().path();
+    if path == "/api/health" || path == "/readyz" {
         return next.run(req).await;
     }
 
-    let bearer = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim);
+    if let Some(expected) = resolve_studio_token() {
+        let bearer = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim);
 
-    let query_token = req.uri().query().and_then(|q| {
-        q.split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(k, _)| *k == "token")
-            .map(|(_, v)| v)
-    });
-
-    let authorized = bearer
-        .or(query_token)
-        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
-
-    if authorized {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Unauthorized: invalid or missing STUDIO_AUTH_TOKEN" })),
-        )
-            .into_response()
+        let authorized =
+            bearer.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(
+                    serde_json::json!({ "error": "Unauthorized: invalid or missing Bearer token" }),
+                ),
+            )
+                .into_response();
+        }
+        return next.run(req).await;
     }
+
+    let allow_unauth = std::env::var("VELDIS_ALLOW_UNAUTHENTICATED")
+        .map(|v| {
+            let l = v.trim().to_ascii_lowercase();
+            l == "1" || l == "true" || l == "yes"
+        })
+        .unwrap_or(false);
+
+    if !allow_unauth {
+        if let Some(host) = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+        {
+            let h_clean = host.trim().to_ascii_lowercase();
+            let host_only = if let Some(rest) = h_clean.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("")
+            } else {
+                h_clean.rsplit_once(':').map(|(a, _)| a).unwrap_or(&h_clean)
+            };
+            if host_only != "localhost" && host_only != "127.0.0.1" && host_only != "::1" {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "Unauthorized: STUDIO_AUTH_TOKEN required for non-loopback requests" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
 }
 
-fn read_process_rss_bytes() -> Option<usize> {
-    let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let rss_pages = raw.split_whitespace().nth(1)?.parse::<usize>().ok()?;
-    Some(rss_pages.saturating_mul(4096))
+async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    if is_api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
 }
 
-fn collect_live_telemetry(
-    state: &StudioState,
-    prev_total_ops: &mut u64,
-    prev_core_ops: &mut Vec<u64>,
-    elapsed_secs: f64,
-) -> TelemetryData {
+fn read_proc_memory_status() -> (Option<usize>, Option<usize>) {
+    let mut rss = None;
+    let mut peak_hwm = None;
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    rss = Some(kb.saturating_mul(1024));
+                }
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    peak_hwm = Some(kb.saturating_mul(1024));
+                }
+            }
+        }
+    }
+    if rss.is_none() {
+        if let Ok(raw) = std::fs::read_to_string("/proc/self/statm") {
+            if let Some(pages) = raw
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+                rss = Some(pages.saturating_mul(page_size));
+            }
+        }
+    }
+    (rss, peak_hwm)
+}
+
+fn read_proc_cpu_jiffies() -> Option<(u64, u64)> {
+    let self_stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rparen = self_stat.rfind(')')?;
+    let fields: Vec<&str> = self_stat[rparen + 1..].split_whitespace().collect();
+    // Fields after ')': 0=state, ..., 11=utime, 12=stime
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    let proc_jiffies = utime.saturating_add(stime);
+
+    let sys_stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let cpu_line = sys_stat.lines().find(|l| l.starts_with("cpu "))?;
+    let total_sys: u64 = cpu_line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .sum();
+    Some((proc_jiffies, total_sys))
+}
+
+fn collect_live_telemetry_shared(state: &StudioState) -> TelemetryData {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
 
+    let mut sampler = state.sampler.lock();
+    let elapsed_secs = sampler
+        .last_sample_time
+        .map(|t| t.elapsed().as_secs_f64().max(0.05))
+        .unwrap_or(0.5);
+    sampler.last_sample_time = Some(std::time::Instant::now());
+
+    let cur_cpu_sample = read_proc_cpu_jiffies();
+    let cpu_utilization_percent = match (sampler.prev_proc_jiffies, cur_cpu_sample) {
+        (Some((p0, s0)), Some((p1, s1))) if s1 > s0 => {
+            let pct = ((p1.saturating_sub(p0) as f64) / (s1 - s0) as f64) * 100.0;
+            Some((pct.clamp(0.0, 100.0) * 100.0).round() / 100.0)
+        }
+        _ => None,
+    };
+    sampler.prev_proc_jiffies = cur_cpu_sample;
+
+    let (rss_mem_opt, peak_mem_opt) = read_proc_memory_status();
+
+    let net_rx = crate::network::GLOBAL_NET_RX_BYTES.load(Ordering::Relaxed);
+    let net_tx = crate::network::GLOBAL_NET_TX_BYTES.load(Ordering::Relaxed);
+    let rx_delta = net_rx.saturating_sub(sampler.prev_net_rx);
+    let tx_delta = net_tx.saturating_sub(sampler.prev_net_tx);
+    sampler.prev_net_rx = net_rx;
+    sampler.prev_net_tx = net_tx;
+    let net_rx_bytes_per_sec = ((rx_delta as f64) / elapsed_secs).round() as u64;
+    let net_tx_bytes_per_sec = ((tx_delta as f64) / elapsed_secs).round() as u64;
+
     if let Some(ref ctx) = state.engine {
         let total_ops = crate::network::GLOBAL_TOTAL_OPS.load(Ordering::Relaxed);
-        let delta_ops = total_ops.saturating_sub(*prev_total_ops);
-        *prev_total_ops = total_ops;
-        let rps = ((delta_ops as f64) / elapsed_secs.max(0.05)).round() as u64;
+        let delta_ops = total_ops.saturating_sub(sampler.prev_total_ops);
+        sampler.prev_total_ops = total_ops;
+        let rps = ((delta_ops as f64) / elapsed_secs).round() as u64;
 
         let active_conns = crate::network::GLOBAL_ACTIVE_CONNS.load(Ordering::Relaxed);
-        let (p50, p99) = ctx.latency.p50_p99_micros();
+        let (p50, p95, p99) = ctx.latency.p50_p95_p99_micros();
         let cache_mem = ctx.cache.memory_usage();
-        let used_mem = read_process_rss_bytes().unwrap_or(cache_mem);
+        let used_mem = rss_mem_opt.unwrap_or(cache_mem);
         let max_mem = ctx.cache.max_memory();
         let evictions = ctx.cache.evictions_count() as u64;
         let total_keys = ctx.cache.len();
+        let hits = ctx.cache.hits_count();
+        let misses = ctx.cache.misses_count();
+        let total_lookups = hits.saturating_add(misses);
+        let cache_hit_ratio = if total_lookups > 0 {
+            Some(((hits as f64 / total_lookups as f64) * 10000.0).round() / 10000.0)
+        } else {
+            None
+        };
+
+        let aof_enabled = ctx.aof.is_enabled();
+        let aof_write_latency_micros = if aof_enabled {
+            Some(ctx.aof.last_write_micros())
+        } else {
+            None
+        };
+        let aof_write_errors = ctx.aof.append_errors();
+
+        let repl = ctx.repl_hub.repl_stats();
+        let replication_lag_bytes = if repl.role == "slave" {
+            Some((repl.master_repl_offset - repl.replica_offset).max(0))
+        } else if repl.connected_replicas > 0 {
+            Some(repl.max_lag_bytes)
+        } else {
+            None
+        };
+
+        let vector_indexes = ctx.vector_engine.index_count();
+        let vector_total_docs = ctx.vector_engine.total_vectors();
+        let vector_index_bytes = ctx.vector_engine.estimated_memory_bytes();
+        let (vector_searches_total, last_vsearch_us) = ctx.vector_engine.search_stats();
+        let vector_search_latency_micros = if vector_searches_total > 0 {
+            Some(last_vsearch_us)
+        } else {
+            None
+        };
 
         let num_cores = ctx.core_ops.len().max(1);
-        if prev_core_ops.len() != num_cores {
-            prev_core_ops.resize(num_cores, 0);
+        if sampler.prev_core_ops.len() != num_cores {
+            sampler.prev_core_ops.resize(num_cores, 0);
         }
 
-        let mut cpu_cores = Vec::with_capacity(num_cores);
-        let keys_per_core_est = total_keys / num_cores;
+        let mut core_deltas = Vec::with_capacity(num_cores);
+        let mut total_core_delta = 0u64;
         for (i, counter) in ctx.core_ops.iter().enumerate() {
             let cur = counter.0.load(Ordering::Relaxed);
-            let delta = cur.saturating_sub(prev_core_ops[i]);
-            prev_core_ops[i] = cur;
-            let core_rps = ((delta as f64) / elapsed_secs.max(0.05)).round() as u64;
-            let load_pct = if core_rps == 0 {
-                0
+            let d = cur.saturating_sub(sampler.prev_core_ops[i]);
+            sampler.prev_core_ops[i] = cur;
+            total_core_delta = total_core_delta.saturating_add(d);
+            core_deltas.push(d);
+        }
+
+        let proc_cpu = cpu_utilization_percent.unwrap_or(0.0);
+        let mut cpu_cores = Vec::with_capacity(num_cores);
+        let keys_per_core_est = total_keys / num_cores;
+        for (i, &delta) in core_deltas.iter().enumerate() {
+            let core_rps = ((delta as f64) / elapsed_secs).round() as u64;
+            let cpu_pct_u8 = if total_core_delta > 0 && proc_cpu > 0.0 {
+                let share =
+                    (delta as f64 / total_core_delta as f64) * proc_cpu * (num_cores as f64);
+                share.round().clamp(0.0, 100.0) as u8
             } else {
-                ((core_rps as f64 / 500_000.0) * 100.0).clamp(1.0, 100.0) as u8
+                proc_cpu.round().clamp(0.0, 100.0) as u8
             };
             cpu_cores.push(CoreTelemetryDto {
                 core_id: i,
-                cpu_percent: load_pct,
-                load_percent: load_pct,
+                cpu_percent: cpu_pct_u8,
+                load_percent: cpu_pct_u8,
                 ops_sec: core_rps,
                 sqe_depth: 0,
                 cqe_pending: 0,
@@ -429,31 +670,62 @@ fn collect_live_telemetry(
             };
             (st.to_string(), assigned)
         } else {
-            ("ok".to_string(), 16_384)
+            ("standalone".to_string(), 0)
         };
 
         TelemetryData {
             timestamp_ms: now_ms,
             rps,
             p50_latency_micros: p50,
+            p95_latency_micros: p95,
             p99_latency_micros: p99,
+            cpu_utilization_percent,
             memory_bytes: cache_mem,
             used_memory_bytes: used_mem,
+            peak_memory_bytes: peak_mem_opt,
             max_memory_bytes: max_mem,
             eviction_count: evictions,
             active_connections: active_conns,
             total_keys,
+            cache_hits: hits,
+            cache_misses: misses,
+            cache_hit_ratio,
+            net_rx_bytes: net_rx,
+            net_tx_bytes: net_tx,
+            net_rx_bytes_per_sec,
+            net_tx_bytes_per_sec,
+            aof_enabled,
+            aof_write_latency_micros,
+            aof_write_errors,
+            replication_role: repl.role.to_string(),
+            replication_offset: if repl.role == "slave" {
+                repl.replica_offset
+            } else {
+                repl.master_repl_offset
+            },
+            replication_lag_bytes,
+            vector_indexes,
+            vector_total_docs,
+            vector_index_bytes,
+            vector_searches_total,
+            vector_search_latency_micros,
             cluster_state,
             cluster_slots_assigned,
             cpu_cores,
         }
     } else {
-        let mut fallback = TelemetryData {
+        TelemetryData {
             timestamp_ms: now_ms,
+            cpu_utilization_percent,
+            used_memory_bytes: rss_mem_opt.unwrap_or(0),
+            peak_memory_bytes: peak_mem_opt,
+            active_connections: crate::network::GLOBAL_ACTIVE_CONNS.load(Ordering::Relaxed),
+            net_rx_bytes: net_rx,
+            net_tx_bytes: net_tx,
+            net_rx_bytes_per_sec,
+            net_tx_bytes_per_sec,
             ..Default::default()
-        };
-        fallback.active_connections = crate::network::GLOBAL_ACTIVE_CONNS.load(Ordering::Relaxed);
-        fallback
+        }
     }
 }
 
@@ -505,14 +777,55 @@ async fn health_handler(State(state): State<StudioState>) -> Json<HealthResponse
 }
 
 async fn telemetry_snapshot_handler(State(state): State<StudioState>) -> Json<TelemetryData> {
-    let t = state.telemetry.read().await;
-    Json(t.clone())
+    if state.engine.is_some() {
+        let data = collect_live_telemetry_shared(&state);
+        *state.telemetry.write().await = data.clone();
+        Json(data)
+    } else {
+        let t = state.telemetry.read().await;
+        Json(t.clone())
+    }
 }
 
 async fn exec_command_handler(
     State(state): State<StudioState>,
     Json(payload): Json<ExecRequest>,
 ) -> impl IntoResponse {
+    if state.engine.is_none() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ExecResponse {
+                output: String::new(),
+                error: Some("Engine context not attached to Studio server".to_string()),
+                latency_micros: 0.0,
+            }),
+        );
+    }
+
+    if resolve_studio_token().is_none() {
+        let first_word = payload
+            .command
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            first_word.as_str(),
+            "CONFIG" | "ACL" | "REPLICAOF" | "SLAVEOF" | "FLUSHALL" | "FLUSHDB"
+        ) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ExecResponse {
+                    output: String::new(),
+                    error: Some(
+                        "ERR Administrative/destructive commands via Studio require STUDIO_AUTH_TOKEN"
+                            .to_string(),
+                    ),
+                    latency_micros: 0.0,
+                }),
+            );
+        }
+    }
     let Some(ref ctx) = state.engine else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -582,11 +895,9 @@ async fn get_key_handler(
 ) -> impl IntoResponse {
     if let Some(ref ctx) = state.engine {
         return match ctx.cache.get_key_snapshot(key.as_bytes()) {
-            Some(snap) => (
-                StatusCode::OK,
-                Json(snapshot_to_dto(snap, ctx.client_port)),
-            )
-                .into_response(),
+            Some(snap) => {
+                (StatusCode::OK, Json(snapshot_to_dto(snap, ctx.client_port))).into_response()
+            }
             None => (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({ "error": "Key not found" })),
@@ -613,9 +924,7 @@ async fn create_key_handler(
     if let Some(ref ctx) = state.engine {
         let key_bytes = payload.key.as_bytes();
         let val_bytes = payload.value.as_bytes();
-        let ttl = payload
-            .ttl_seconds
-            .map(std::time::Duration::from_secs);
+        let ttl = payload.ttl_seconds.map(std::time::Duration::from_secs);
 
         if let Some(d) = ttl {
             ctx.cache.set_with_ttl(key_bytes, val_bytes, d);
@@ -757,22 +1066,11 @@ async fn ws_telemetry_handler(
 
 async fn handle_ws_telemetry(mut socket: WebSocket, state: StudioState) {
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
-    let mut prev_total_ops = crate::network::GLOBAL_TOTAL_OPS.load(Ordering::Relaxed);
-    let mut prev_core_ops = Vec::new();
-    let mut last_tick = std::time::Instant::now();
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let elapsed = last_tick.elapsed().as_secs_f64();
-                last_tick = std::time::Instant::now();
-
-                let data = collect_live_telemetry(
-                    &state,
-                    &mut prev_total_ops,
-                    &mut prev_core_ops,
-                    elapsed,
-                );
+                let data = collect_live_telemetry_shared(&state);
 
                 {
                     let mut w = state.telemetry.write().await;
@@ -801,21 +1099,39 @@ async fn handle_ws_telemetry(mut socket: WebSocket, state: StudioState) {
     }
 }
 
-/// Builds the Axum Router for Veldis Studio API.
+/// Builds the Axum Router for Veldis Studio API with strict CORS and security headers.
 pub fn create_studio_router(state: StudioState) -> Router {
-    let cors = match std::env::var("STUDIO_CORS_ORIGIN")
+    let default_origins = [
+        HeaderValue::from_static("http://127.0.0.1:3000"),
+        HeaderValue::from_static("http://localhost:3000"),
+        HeaderValue::from_static("http://127.0.0.1:8080"),
+        HeaderValue::from_static("http://localhost:8080"),
+    ];
+    let configured_origins: Vec<HeaderValue> = std::env::var("STUDIO_CORS_ORIGIN")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "*")
-    {
-        Some(origin) => match origin.parse::<HeaderValue>() {
-            Ok(hv) => CorsLayer::new()
-                .allow_origin(hv)
-                .allow_methods(tower_http::cors::Any)
-                .allow_headers(tower_http::cors::Any),
-            Err(_) => CorsLayer::permissive(),
-        },
-        None => CorsLayer::permissive(),
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty() && *item != "*")
+                .filter_map(|item| item.parse::<HeaderValue>().ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let cors_base = CorsLayer::new()
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::DELETE,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+
+    let cors = if configured_origins.is_empty() {
+        cors_base.allow_origin(default_origins)
+    } else {
+        cors_base.allow_origin(configured_origins)
     };
 
     Router::new()
@@ -833,6 +1149,7 @@ pub fn create_studio_router(state: StudioState) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/readyz", get(readyz_handler))
         .layer(middleware::from_fn(studio_auth_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(cors)
         .with_state(state)
 }
@@ -847,25 +1164,50 @@ async fn readyz_handler(State(state): State<StudioState>) -> impl IntoResponse {
 
 async fn metrics_handler(State(state): State<StudioState>) -> impl IntoResponse {
     let body = if let Some(ref ctx) = state.engine {
-        let total_ops = crate::network::GLOBAL_TOTAL_OPS.load(std::sync::atomic::Ordering::Relaxed);
-        let active_conns = crate::network::GLOBAL_ACTIVE_CONNS.load(std::sync::atomic::Ordering::Relaxed);
-        let (p50_us, p99_us) = ctx.latency.p50_p99_micros();
+        let total_ops = crate::network::GLOBAL_TOTAL_OPS.load(Ordering::Relaxed);
+        let active_conns = crate::network::GLOBAL_ACTIVE_CONNS.load(Ordering::Relaxed);
+        let (p50_us, p95_us, p99_us) = ctx.latency.p50_p95_p99_micros();
         let mem_bytes = ctx.cache.memory_usage();
-        let rss_bytes = read_process_rss_bytes().unwrap_or(0);
+        let (rss_opt, peak_opt) = read_proc_memory_status();
+        let rss_bytes = rss_opt.unwrap_or(0);
+        let peak_bytes = peak_opt.unwrap_or(rss_bytes);
         let keys_total = ctx.cache.len();
         let evictions = ctx.cache.evictions_count();
         let expired = ctx.cache.expired_count();
+        let hits = ctx.cache.hits_count();
+        let misses = ctx.cache.misses_count();
+        let net_rx = crate::network::GLOBAL_NET_RX_BYTES.load(Ordering::Relaxed);
+        let net_tx = crate::network::GLOBAL_NET_TX_BYTES.load(Ordering::Relaxed);
         let aof_bytes = ctx.aof.total_bytes_written();
         let aof_records = ctx.aof.total_records_appended();
+        let aof_last_us = ctx.aof.last_write_micros();
+        let aof_errs = ctx.aof.append_errors();
         let vector_indexes = ctx.vector_engine.index_count();
         let total_vectors = ctx.vector_engine.total_vectors();
+        let vector_mem_bytes = ctx.vector_engine.estimated_memory_bytes();
+        let (vsearch_total, vsearch_last_us) = ctx.vector_engine.search_stats();
+        let repl = ctx.repl_hub.repl_stats();
+        let repl_offset = if repl.role == "slave" {
+            repl.replica_offset
+        } else {
+            repl.master_repl_offset
+        };
+        let repl_lag = if repl.role == "slave" {
+            (repl.master_repl_offset - repl.replica_offset).max(0)
+        } else {
+            repl.max_lag_bytes
+        };
         let lua_scripts = ctx.lua_registry.count();
         let uptime_secs = ctx.start_time.elapsed().as_secs();
+        let sampled_cpu = {
+            let t = collect_live_telemetry_shared(&state);
+            t.cpu_utilization_percent.unwrap_or(0.0)
+        };
 
         format!(
             "# HELP veldis_info Veldis build metadata\n\
              # TYPE veldis_info gauge\n\
-             veldis_info{{version=\"{}\",io_engine=\"{}\"}} 1\n\
+             veldis_info{{version=\"{}\",io_engine=\"{}\",role=\"{}\"}} 1\n\
              # HELP veldis_uptime_seconds Server uptime in seconds\n\
              # TYPE veldis_uptime_seconds counter\n\
              veldis_uptime_seconds {uptime_secs}\n\
@@ -875,9 +1217,13 @@ async fn metrics_handler(State(state): State<StudioState>) -> impl IntoResponse 
              # HELP veldis_active_connections Active TCP connections\n\
              # TYPE veldis_active_connections gauge\n\
              veldis_active_connections {active_conns}\n\
+             # HELP veldis_cpu_utilization_percent Process CPU utilization percentage (0-100)\n\
+             # TYPE veldis_cpu_utilization_percent gauge\n\
+             veldis_cpu_utilization_percent {sampled_cpu:.2}\n\
              # HELP veldis_latency_microseconds Command execution latency percentiles\n\
              # TYPE veldis_latency_microseconds gauge\n\
              veldis_latency_microseconds{{quantile=\"0.5\"}} {p50_us}\n\
+             veldis_latency_microseconds{{quantile=\"0.95\"}} {p95_us}\n\
              veldis_latency_microseconds{{quantile=\"0.99\"}} {p99_us}\n\
              # HELP veldis_memory_used_bytes Estimated logical keyspace memory in bytes\n\
              # TYPE veldis_memory_used_bytes gauge\n\
@@ -885,6 +1231,9 @@ async fn metrics_handler(State(state): State<StudioState>) -> impl IntoResponse 
              # HELP veldis_process_resident_memory_bytes Process RSS in bytes\n\
              # TYPE veldis_process_resident_memory_bytes gauge\n\
              veldis_process_resident_memory_bytes {rss_bytes}\n\
+             # HELP veldis_memory_peak_bytes Process peak RSS high-water mark (VmHWM) in bytes\n\
+             # TYPE veldis_memory_peak_bytes gauge\n\
+             veldis_memory_peak_bytes {peak_bytes}\n\
              # HELP veldis_keys_total Total live keys in store\n\
              # TYPE veldis_keys_total gauge\n\
              veldis_keys_total {keys_total}\n\
@@ -894,23 +1243,57 @@ async fn metrics_handler(State(state): State<StudioState>) -> impl IntoResponse 
              # HELP veldis_expired_keys_total Total expired keys purged\n\
              # TYPE veldis_expired_keys_total counter\n\
              veldis_expired_keys_total {expired}\n\
+             # HELP veldis_cache_hits_total Total key lookup hits\n\
+             # TYPE veldis_cache_hits_total counter\n\
+             veldis_cache_hits_total {hits}\n\
+             # HELP veldis_cache_misses_total Total key lookup misses\n\
+             # TYPE veldis_cache_misses_total counter\n\
+             veldis_cache_misses_total {misses}\n\
+             # HELP veldis_net_rx_bytes_total Total RESP bytes received\n\
+             # TYPE veldis_net_rx_bytes_total counter\n\
+             veldis_net_rx_bytes_total {net_rx}\n\
+             # HELP veldis_net_tx_bytes_total Total RESP bytes transmitted\n\
+             # TYPE veldis_net_tx_bytes_total counter\n\
+             veldis_net_tx_bytes_total {net_tx}\n\
              # HELP veldis_aof_bytes_written Total bytes flushed to AOF\n\
              # TYPE veldis_aof_bytes_written counter\n\
              veldis_aof_bytes_written {aof_bytes}\n\
              # HELP veldis_aof_records_total Total AOF commands appended\n\
              # TYPE veldis_aof_records_total counter\n\
              veldis_aof_records_total {aof_records}\n\
+             # HELP veldis_aof_last_write_microseconds Last AOF write+sync latency in microseconds\n\
+             # TYPE veldis_aof_last_write_microseconds gauge\n\
+             veldis_aof_last_write_microseconds {aof_last_us}\n\
+             # HELP veldis_aof_write_errors_total Total AOF write/fsync errors encountered\n\
+             # TYPE veldis_aof_write_errors_total counter\n\
+             veldis_aof_write_errors_total {aof_errs}\n\
              # HELP veldis_vector_indexes_total Number of active HNSW vector indexes\n\
              # TYPE veldis_vector_indexes_total gauge\n\
              veldis_vector_indexes_total {vector_indexes}\n\
              # HELP veldis_vectors_total Total indexed AI vectors across all HNSW indexes\n\
              # TYPE veldis_vectors_total gauge\n\
              veldis_vectors_total {total_vectors}\n\
+             # HELP veldis_vector_memory_bytes Estimated memory used by HNSW vector indexes\n\
+             # TYPE veldis_vector_memory_bytes gauge\n\
+             veldis_vector_memory_bytes {vector_mem_bytes}\n\
+             # HELP veldis_vector_searches_total Total vector similarity searches executed\n\
+             # TYPE veldis_vector_searches_total counter\n\
+             veldis_vector_searches_total {vsearch_total}\n\
+             # HELP veldis_vector_search_latency_micros Last HNSW vector search latency in microseconds\n\
+             # TYPE veldis_vector_search_latency_micros gauge\n\
+             veldis_vector_search_latency_micros {vsearch_last_us}\n\
+             # HELP veldis_replication_offset Current master or replica replication offset\n\
+             # TYPE veldis_replication_offset gauge\n\
+             veldis_replication_offset {repl_offset}\n\
+             # HELP veldis_replication_lag_bytes Maximum observed replication lag in bytes\n\
+             # TYPE veldis_replication_lag_bytes gauge\n\
+             veldis_replication_lag_bytes {repl_lag}\n\
              # HELP veldis_lua_scripts_cached Number of compiled Lua scripts in registry\n\
              # TYPE veldis_lua_scripts_cached gauge\n\
              veldis_lua_scripts_cached {lua_scripts}\n",
             env!("CARGO_PKG_VERSION"),
             ctx.config.io_engine,
+            repl.role,
         )
     } else {
         let t = state.telemetry.read().await;

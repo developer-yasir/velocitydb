@@ -100,11 +100,13 @@ export default function PulseDashboardPage() {
 
   const currentRps = telemetry?.rps ?? 0;
   const currentP99 = typeof telemetry?.p99_latency_micros === "number" ? telemetry.p99_latency_micros : 0;
+  const currentP95 = typeof telemetry?.p95_latency_micros === "number" ? telemetry.p95_latency_micros : 0;
   const currentP50 = typeof telemetry?.p50_latency_micros === "number" ? telemetry.p50_latency_micros : 0;
   const activeConnections = telemetry?.active_connections ?? 0;
   const evictionCount = telemetry?.eviction_count ?? 0;
   const usedMemoryBytes = telemetry?.used_memory_bytes ?? telemetry?.memory_bytes ?? 0;
   const maxMemoryBytes = telemetry?.max_memory_bytes ?? 0;
+  const shardCount = telemetry?.cpu_cores?.length ?? 0;
 
   return (
     <div className="space-y-8 animate-in fade-in duration-300">
@@ -116,11 +118,11 @@ export default function PulseDashboardPage() {
               PULSE DASHBOARD
             </h1>
             <span className="px-2.5 py-0.5 text-[10px] font-mono font-bold uppercase rounded bg-cyan-950/80 text-cyan-300 border border-cyan-800/60 shadow-[0_0_12px_rgba(0,242,254,0.3)]">
-              1.6M+ RPS READY
+              VELDIS v2.1
             </span>
           </div>
           <p className="text-xs text-zinc-400 font-mono mt-1">
-            Real-time live telemetry sampled directly from Linux io_uring completion rings across 16 pinned CPU shards.
+            Live engine telemetry sampled from /proc, request latency histograms, and {shardCount > 0 ? `${shardCount} worker shards` : "worker shards"}.
           </p>
         </div>
 
@@ -146,7 +148,7 @@ export default function PulseDashboardPage() {
           )}
 
           {connectionState === "reconnecting" && (
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-950/40 border border-amber-500/40 font-mono text-xs text-amber-300">
+            <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-amber-950/40 border border-amber-500/40 font-mono text-xs text-amber-300">
               <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400" />
               <span>Backoff Reconnect (#{reconnectAttempts})</span>
               <button
@@ -159,7 +161,7 @@ export default function PulseDashboardPage() {
           )}
 
           {(connectionState === "error" || connectionState === "disconnected") && (
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-rose-950/40 border border-rose-500/40 font-mono text-xs text-rose-300">
+            <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-rose-950/40 border border-rose-500/40 font-mono text-xs text-rose-300">
               <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
               <span>Engine Offline</span>
               <button
@@ -175,10 +177,10 @@ export default function PulseDashboardPage() {
           <div className="hidden lg:flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#0e131d] border border-white/[0.08] font-mono text-xs">
             <span className="text-zinc-400">Cluster Slots:</span>
             <strong className="text-cyan-400">
-              {telemetry?.cluster_slots_assigned ?? 16384}
+              {telemetry?.cluster_slots_assigned ?? 0}
             </strong>
             <span className="text-zinc-600">•</span>
-            <span className="text-zinc-400">P99 SLA:</span>
+            <span className="text-zinc-400">P99:</span>
             <strong className="text-emerald-400">
               {currentP99 > 0 ? `${currentP99.toFixed(1)} µs` : "--"}
             </strong>
@@ -191,10 +193,12 @@ export default function PulseDashboardPage() {
         currentRps={currentRps}
         currentLatency={currentP99}
         p50Latency={currentP50}
+        p95Latency={currentP95}
         activeConnections={activeConnections}
         evictionCount={evictionCount}
         usedMemoryBytes={usedMemoryBytes}
         maxMemoryBytes={maxMemoryBytes}
+        shardCount={shardCount}
       />
 
       {/* 2. Live RPS Monitor (Directly fed from incoming WebSocket sliding window) */}
