@@ -17,12 +17,15 @@
 //! - **AOF Replay & Recovery**: Fully parses and reconstructs the in-memory database on startup
 //!   using the zero-copy RESP parser.
 
-use crate::db::LocalCache;
+use crate::db::{LocalCache, SharedCache};
 use crate::parser;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::io::Write;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Sector and page alignment required for Direct I/O (`O_DIRECT`) operations (4 KiB).
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
@@ -40,7 +43,7 @@ pub enum AofSyncMode {
     Always,
     /// Background fiber flushes and syncs data to disk once per second.
     EverySec,
-    /// Relies on kernel Direct I/O write completion without explicit fsync.
+    /// Disables AOF staging and disk writes (pure in-memory mode).
     No,
 }
 
@@ -58,7 +61,7 @@ impl AlignedBuffer {
     /// Allocates a new `AlignedBuffer` with capacity rounded up to the nearest multiple of `DIRECT_IO_ALIGNMENT`.
     pub fn new(min_capacity: usize) -> Self {
         let align = DIRECT_IO_ALIGNMENT;
-        let capacity = ((min_capacity + align - 1) / align) * align;
+        let capacity = min_capacity.max(1).div_ceil(align) * align;
         let layout = std::alloc::Layout::from_size_align(capacity, align)
             .expect("Valid memory layout for AlignedBuffer");
 
@@ -372,6 +375,12 @@ impl AofQueue {
         self.inner.borrow_mut().push_back(record);
     }
 
+    /// Pushes a serialized RESP command to the front of the queue (used to preserve FIFO order).
+    #[inline]
+    pub fn push_front(&self, record: Rc<[u8]>) {
+        self.inner.borrow_mut().push_front(record);
+    }
+
     /// Pops the next queued command.
     #[inline]
     pub fn pop(&self) -> Option<Rc<[u8]>> {
@@ -529,8 +538,8 @@ impl AofEngine {
         let mut count = 0;
         while let Some(record) = self.queue.pop() {
             if buf.available() < record.len() {
-                // If record does not fit in remaining capacity, re-queue and flush current batch
-                self.queue.push(record);
+                // Preserve exact FIFO order when batch buffer is full
+                self.queue.push_front(record);
                 break;
             }
             buf.append(&record);
@@ -552,121 +561,538 @@ impl AofEngine {
             return Ok(0);
         }
 
-        let mut pipeline = parser::parse_pipeline(&data);
         let mut replayed = 0;
+        let mut offset = 0usize;
 
-        while let Some(res) = pipeline.next() {
-            let frame = match res {
-                Ok(f) => f,
-                Err(_) => break, // Reached padding or incomplete trailer
-            };
+        while offset < data.len() {
+            while offset < data.len() && data[offset] == 0 {
+                offset += 1;
+            }
+            if offset >= data.len() {
+                break;
+            }
 
-            let mut args = frame.args();
-            let cmd = match args.next() {
-                Some(c) => c,
-                None => continue,
-            };
+            let mut pipeline = parser::parse_pipeline(&data[offset..]);
+            for res in pipeline.by_ref() {
+                let frame = match res {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
 
-            if cmd.eq_ignore_ascii_case(b"SET") {
-                if let (Some(k), Some(v)) = (args.next(), args.next()) {
-                    let mut ttl = None;
-                    if let Some(opt) = args.next() {
-                        if opt.eq_ignore_ascii_case(b"PX") {
-                            if let Some(ms_bytes) = args.next() {
-                                if let Ok(ms) = parser::parse_i64(ms_bytes) {
-                                    if ms > 0 {
-                                        ttl = Some(Duration::from_millis(ms as u64));
+                let mut args = frame.args();
+                let cmd = match args.next() {
+                    Some(c) => c,
+                    None => continue,
+                };
+
+                if cmd.eq_ignore_ascii_case(b"SET") {
+                    if let (Some(k), Some(v)) = (args.next(), args.next()) {
+                        let mut ttl = None;
+                        if let Some(opt) = args.next() {
+                            if opt.eq_ignore_ascii_case(b"PX") {
+                                if let Some(ms_bytes) = args.next() {
+                                    if let Ok(ms) = parser::parse_i64(ms_bytes) {
+                                        if ms > 0 {
+                                            ttl = Some(Duration::from_millis(ms as u64));
+                                        }
+                                    }
+                                }
+                            } else if opt.eq_ignore_ascii_case(b"EX") {
+                                if let Some(s_bytes) = args.next() {
+                                    if let Ok(s) = parser::parse_i64(s_bytes) {
+                                        if s > 0 {
+                                            ttl = Some(Duration::from_secs(s as u64));
+                                        }
                                     }
                                 }
                             }
-                        } else if opt.eq_ignore_ascii_case(b"EX") {
-                            if let Some(s_bytes) = args.next() {
-                                if let Ok(s) = parser::parse_i64(s_bytes) {
-                                    if s > 0 {
-                                        ttl = Some(Duration::from_secs(s as u64));
-                                    }
-                                }
-                            }
                         }
-                    }
-                    if let Some(d) = ttl {
-                        cache.set_with_ttl(k, v, d);
-                    } else {
-                        cache.set(k, v);
-                    }
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"DEL") {
-                if let Some(k) = args.next() {
-                    cache.del(k);
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"HSET") {
-                if let (Some(k), Some(f), Some(v)) = (args.next(), args.next(), args.next()) {
-                    cache.hset(k, f, v);
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"HDEL") {
-                if let (Some(k), Some(f)) = (args.next(), args.next()) {
-                    cache.hdel(k, f);
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"LPUSH") {
-                if let (Some(k), Some(v)) = (args.next(), args.next()) {
-                    cache.lpush(k, v);
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"RPUSH") {
-                if let (Some(k), Some(v)) = (args.next(), args.next()) {
-                    cache.rpush(k, v);
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"LPOP") {
-                if let Some(k) = args.next() {
-                    cache.lpop(k);
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"RPOP") {
-                if let Some(k) = args.next() {
-                    cache.rpop(k);
-                    replayed += 1;
-                }
-            } else if cmd.eq_ignore_ascii_case(b"ZADD") {
-                if let (Some(k), Some(score_b), Some(m)) = (args.next(), args.next(), args.next()) {
-                    if let Ok(score_str) = std::str::from_utf8(score_b) {
-                        if let Ok(score) = score_str.parse::<f64>() {
-                            cache.zadd(k, score, m);
-                            replayed += 1;
+                        if let Some(d) = ttl {
+                            cache.set_with_ttl(k, v, d);
+                        } else {
+                            cache.set(k, v);
                         }
-                    }
-                }
-            } else if cmd.eq_ignore_ascii_case(b"SETBIT") {
-                if let (Some(k), Some(off_b), Some(v_b)) = (args.next(), args.next(), args.next()) {
-                    if let (Ok(off), Ok(v)) = (parser::parse_i64(off_b), parser::parse_i64(v_b)) {
-                        if off >= 0 && (v == 0 || v == 1) {
-                            let _ = cache.setbit(k, off as usize, v as u8);
-                            replayed += 1;
-                        }
-                    }
-                }
-            } else if cmd.eq_ignore_ascii_case(b"XADD") {
-                if let (Some(k), Some(id_b)) = (args.next(), args.next()) {
-                    let id_req = crate::db::StreamId::parse(id_b);
-                    let mut fields = Vec::new();
-                    while let Some(f) = args.next() {
-                        if let Some(v) = args.next() {
-                            fields.push((f.to_vec(), v.to_vec()));
-                        }
-                    }
-                    if !fields.is_empty() {
-                        let _ = cache.xadd(k, id_req, fields);
                         replayed += 1;
                     }
+                } else if cmd.eq_ignore_ascii_case(b"DEL") {
+                    for k in args {
+                        cache.del(k);
+                    }
+                    replayed += 1;
+                } else if cmd.eq_ignore_ascii_case(b"EXPIRE") {
+                    if let (Some(k), Some(s_b)) = (args.next(), args.next()) {
+                        if let Ok(secs) = parser::parse_i64(s_b) {
+                            if secs > 0 {
+                                cache.expire(k, Duration::from_secs(secs as u64));
+                            } else {
+                                cache.del(k);
+                            }
+                            replayed += 1;
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"PEXPIRE") {
+                    if let (Some(k), Some(ms_b)) = (args.next(), args.next()) {
+                        if let Ok(ms) = parser::parse_i64(ms_b) {
+                            if ms > 0 {
+                                cache.expire(k, Duration::from_millis(ms as u64));
+                            } else {
+                                cache.del(k);
+                            }
+                            replayed += 1;
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
+                    cache.clear();
+                    replayed += 1;
+                } else if cmd.eq_ignore_ascii_case(b"HSET") {
+                    if let (Some(k), Some(f), Some(v)) = (args.next(), args.next(), args.next()) {
+                        cache.hset(k, f, v);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"HDEL") {
+                    if let (Some(k), Some(f)) = (args.next(), args.next()) {
+                        cache.hdel(k, f);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"LPUSH") {
+                    if let (Some(k), Some(v)) = (args.next(), args.next()) {
+                        cache.lpush(k, v);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"RPUSH") {
+                    if let (Some(k), Some(v)) = (args.next(), args.next()) {
+                        cache.rpush(k, v);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"LPOP") {
+                    if let Some(k) = args.next() {
+                        cache.lpop(k);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"RPOP") {
+                    if let Some(k) = args.next() {
+                        cache.rpop(k);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"ZADD") {
+                    if let (Some(k), Some(score_b), Some(m)) = (args.next(), args.next(), args.next()) {
+                        if let Ok(score_str) = std::str::from_utf8(score_b) {
+                            if let Ok(score) = score_str.parse::<f64>() {
+                                cache.zadd(k, score, m);
+                                replayed += 1;
+                            }
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"ZREM") {
+                    if let (Some(k), Some(m)) = (args.next(), args.next()) {
+                        cache.zrem(k, m);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"SETBIT") {
+                    if let (Some(k), Some(off_b), Some(v_b)) = (args.next(), args.next(), args.next()) {
+                        if let (Ok(off), Ok(v)) = (parser::parse_i64(off_b), parser::parse_i64(v_b)) {
+                            if off >= 0 && (v == 0 || v == 1) {
+                                let _ = cache.setbit(k, off as usize, v as u8);
+                                replayed += 1;
+                            }
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"XADD") {
+                    if let (Some(k), Some(id_b)) = (args.next(), args.next()) {
+                        let id_req = crate::db::StreamId::parse(id_b);
+                        let mut fields = Vec::new();
+                        while let Some(f) = args.next() {
+                            if let Some(v) = args.next() {
+                                fields.push((f.to_vec(), v.to_vec()));
+                            }
+                        }
+                        if !fields.is_empty() {
+                            let _ = cache.xadd(k, id_req, fields);
+                            replayed += 1;
+                        }
+                    }
                 }
+            }
+
+            let consumed = pipeline.consumed();
+            if consumed == 0 {
+                offset += 1;
+            } else {
+                offset += consumed;
             }
         }
 
         Ok(replayed)
+    }
+}
+
+/// Thread-safe, zero-per-write-allocation AOF engine shared across all worker shards.
+///
+/// Appends RESP records directly into a pre-allocated staging `Vec<u8>`, swaps buffers with
+/// a dedicated background writer thread, appends cleanly at EOF across restarts, and performs
+/// periodic `fdatasync()` in `EverySec` mode (or immediately in `Always` mode).
+#[derive(Clone)]
+pub struct SharedAofEngine {
+    path: String,
+    sync_mode: AofSyncMode,
+    staging: Arc<Mutex<Vec<u8>>>,
+    total_bytes_written: Arc<AtomicU64>,
+    total_records_appended: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl SharedAofEngine {
+    pub fn new(path: &str, sync_mode: AofSyncMode) -> Self {
+        Self {
+            path: path.to_string(),
+            sync_mode,
+            staging: Arc::new(Mutex::new(Vec::with_capacity(256 * 1024))),
+            total_bytes_written: Arc::new(AtomicU64::new(0)),
+            total_records_appended: Arc::new(AtomicU64::new(0)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.sync_mode != AofSyncMode::No
+    }
+
+    #[inline]
+    pub fn sync_mode(&self) -> AofSyncMode {
+        self.sync_mode
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn total_bytes_written(&self) -> u64 {
+        self.total_bytes_written.load(Ordering::Relaxed)
+    }
+
+    pub fn total_records_appended(&self) -> u64 {
+        self.total_records_appended.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn write_bulk_into(buf: &mut Vec<u8>, data: &[u8]) {
+        buf.push(b'$');
+        let mut itoa = [0u8; 20];
+        let mut n = data.len();
+        if n == 0 {
+            buf.push(b'0');
+        } else {
+            let mut i = 0;
+            while n > 0 {
+                itoa[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                i += 1;
+            }
+            while i > 0 {
+                i -= 1;
+                buf.push(itoa[i]);
+            }
+        }
+        buf.extend_from_slice(b"\r\n");
+        buf.extend_from_slice(data);
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    #[inline]
+    pub fn append_set(&self, key: &[u8], val: &[u8], ttl: Option<Duration>) {
+        if self.sync_mode == AofSyncMode::No {
+            return;
+        }
+        self.total_records_appended.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.staging.lock().unwrap();
+        if let Some(d) = ttl {
+            let ms_str = (d.as_millis() as u64).to_string();
+            guard.extend_from_slice(b"*5\r\n$3\r\nSET\r\n");
+            Self::write_bulk_into(&mut guard, key);
+            Self::write_bulk_into(&mut guard, val);
+            Self::write_bulk_into(&mut guard, b"PX");
+            Self::write_bulk_into(&mut guard, ms_str.as_bytes());
+        } else {
+            guard.extend_from_slice(b"*3\r\n$3\r\nSET\r\n");
+            Self::write_bulk_into(&mut guard, key);
+            Self::write_bulk_into(&mut guard, val);
+        }
+    }
+
+    #[inline]
+    pub fn append_raw_bytes(&self, bytes: &[u8]) {
+        if self.sync_mode == AofSyncMode::No || bytes.is_empty() {
+            return;
+        }
+        self.total_records_appended.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.staging.lock().unwrap();
+        guard.extend_from_slice(bytes);
+    }
+
+    pub fn append_cmd(&self, args: &[&[u8]]) {
+        if self.sync_mode == AofSyncMode::No || args.is_empty() {
+            return;
+        }
+        self.total_records_appended.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.staging.lock().unwrap();
+        guard.push(b'*');
+        guard.extend_from_slice(args.len().to_string().as_bytes());
+        guard.extend_from_slice(b"\r\n");
+        for a in args {
+            Self::write_bulk_into(&mut guard, a);
+        }
+    }
+
+    pub fn replay_shared(&self, cache: &SharedCache) -> std::io::Result<usize> {
+        let path = std::path::Path::new(&self.path);
+        if !path.exists() {
+            return Ok(0);
+        }
+        let data = std::fs::read(path)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+
+        let mut replayed = 0;
+        let mut offset = 0usize;
+
+        while offset < data.len() {
+            while offset < data.len() && data[offset] == 0 {
+                offset += 1;
+            }
+            if offset >= data.len() {
+                break;
+            }
+
+            let mut pipeline = parser::parse_pipeline(&data[offset..]);
+            for res in pipeline.by_ref() {
+                let frame = match res {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                let mut args = frame.args();
+                let cmd = match args.next() {
+                    Some(c) => c,
+                    None => continue,
+                };
+
+                if cmd.eq_ignore_ascii_case(b"SET") {
+                    if let (Some(k), Some(v)) = (args.next(), args.next()) {
+                        let mut ttl = None;
+                        if let Some(opt) = args.next() {
+                            if opt.eq_ignore_ascii_case(b"PX") {
+                                if let Some(ms_b) = args.next() {
+                                    if let Ok(ms) = parser::parse_i64(ms_b) {
+                                        if ms > 0 {
+                                            ttl = Some(Duration::from_millis(ms as u64));
+                                        }
+                                    }
+                                }
+                            } else if opt.eq_ignore_ascii_case(b"EX") {
+                                if let Some(s_b) = args.next() {
+                                    if let Ok(s) = parser::parse_i64(s_b) {
+                                        if s > 0 {
+                                            ttl = Some(Duration::from_secs(s as u64));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        match ttl {
+                            Some(d) => cache.set_with_ttl(k, v, d),
+                            None => cache.set(k, v),
+                        }
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"DEL") {
+                    for k in args {
+                        cache.del(k);
+                    }
+                    replayed += 1;
+                } else if cmd.eq_ignore_ascii_case(b"EXPIRE") {
+                    if let (Some(k), Some(s_b)) = (args.next(), args.next()) {
+                        if let Ok(secs) = parser::parse_i64(s_b) {
+                            if secs > 0 {
+                                cache.expire(k, Duration::from_secs(secs as u64));
+                            } else {
+                                cache.del(k);
+                            }
+                            replayed += 1;
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"PEXPIRE") {
+                    if let (Some(k), Some(ms_b)) = (args.next(), args.next()) {
+                        if let Ok(ms) = parser::parse_i64(ms_b) {
+                            if ms > 0 {
+                                cache.expire(k, Duration::from_millis(ms as u64));
+                            } else {
+                                cache.del(k);
+                            }
+                            replayed += 1;
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
+                    cache.clear();
+                    replayed += 1;
+                } else if cmd.eq_ignore_ascii_case(b"HSET") {
+                    if let (Some(k), Some(f), Some(v)) = (args.next(), args.next(), args.next()) {
+                        cache.hset(k, f, v);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"HDEL") {
+                    if let (Some(k), Some(f)) = (args.next(), args.next()) {
+                        cache.hdel(k, f);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"LPUSH") {
+                    if let (Some(k), Some(v)) = (args.next(), args.next()) {
+                        cache.lpush(k, v);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"RPUSH") {
+                    if let (Some(k), Some(v)) = (args.next(), args.next()) {
+                        cache.rpush(k, v);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"LPOP") {
+                    if let Some(k) = args.next() {
+                        cache.lpop(k);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"RPOP") {
+                    if let Some(k) = args.next() {
+                        cache.rpop(k);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"ZADD") {
+                    if let (Some(k), Some(score_b), Some(m)) = (args.next(), args.next(), args.next()) {
+                        if let Ok(score_str) = std::str::from_utf8(score_b) {
+                            if let Ok(score) = score_str.parse::<f64>() {
+                                cache.zadd(k, score, m);
+                                replayed += 1;
+                            }
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"ZREM") {
+                    if let (Some(k), Some(m)) = (args.next(), args.next()) {
+                        cache.zrem(k, m);
+                        replayed += 1;
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"SETBIT") {
+                    if let (Some(k), Some(off_b), Some(v_b)) = (args.next(), args.next(), args.next()) {
+                        if let (Ok(off), Ok(v)) = (parser::parse_i64(off_b), parser::parse_i64(v_b)) {
+                            if off >= 0 && (v == 0 || v == 1) {
+                                let _ = cache.setbit(k, off as usize, v as u8);
+                                replayed += 1;
+                            }
+                        }
+                    }
+                } else if cmd.eq_ignore_ascii_case(b"XADD") {
+                    if let (Some(k), Some(id_b)) = (args.next(), args.next()) {
+                        let id_req = crate::db::StreamId::parse(id_b);
+                        let mut fields = Vec::new();
+                        while let Some(f) = args.next() {
+                            if let Some(v) = args.next() {
+                                fields.push((f.to_vec(), v.to_vec()));
+                            }
+                        }
+                        if !fields.is_empty() {
+                            let _ = cache.xadd(k, id_req, fields);
+                            replayed += 1;
+                        }
+                    }
+                }
+            }
+
+            let consumed = pipeline.consumed();
+            if consumed == 0 {
+                offset += 1;
+            } else {
+                offset += consumed;
+            }
+        }
+
+        Ok(replayed)
+    }
+
+    pub fn spawn_writer_thread(&self) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let engine = self.clone();
+        std::thread::Builder::new()
+            .name("velocitydb-aof-writer".to_string())
+            .spawn(move || {
+                if engine.sync_mode == AofSyncMode::No {
+                    return;
+                }
+                if let Some(parent) = std::path::Path::new(&engine.path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let mut file = match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&engine.path)
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("[AOF] Failed to open {}: {e}", engine.path);
+                        return;
+                    }
+                };
+                let mut local_buf = Vec::with_capacity(256 * 1024);
+                let mut last_sync = Instant::now();
+                let mut dirty_since_sync = false;
+
+                while !engine.shutdown.load(Ordering::Relaxed) {
+                    {
+                        let mut guard = engine.staging.lock().unwrap();
+                        if !guard.is_empty() {
+                            std::mem::swap(&mut *guard, &mut local_buf);
+                        }
+                    }
+                    if !local_buf.is_empty() {
+                        if let Err(e) = file.write_all(&local_buf) {
+                            eprintln!("[AOF] Write error: {e}");
+                        } else {
+                            engine
+                                .total_bytes_written
+                                .fetch_add(local_buf.len() as u64, Ordering::Relaxed);
+                            dirty_since_sync = true;
+                        }
+                        local_buf.clear();
+
+                        if engine.sync_mode == AofSyncMode::Always {
+                            let _ = file.sync_data();
+                            dirty_since_sync = false;
+                            last_sync = Instant::now();
+                        }
+                    } else {
+                        if dirty_since_sync
+                            && engine.sync_mode == AofSyncMode::EverySec
+                            && last_sync.elapsed() >= Duration::from_secs(1)
+                        {
+                            let _ = file.sync_data();
+                            dirty_since_sync = false;
+                            last_sync = Instant::now();
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+
+                    if dirty_since_sync
+                        && engine.sync_mode == AofSyncMode::EverySec
+                        && last_sync.elapsed() >= Duration::from_secs(1)
+                    {
+                        let _ = file.sync_data();
+                        dirty_since_sync = false;
+                        last_sync = Instant::now();
+                    }
+                }
+            })
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
     }
 }
 
@@ -685,46 +1111,65 @@ mod linux {
         mut buffer: AlignedBuffer,
     ) -> std::io::Result<()> {
         let path = aof.path().to_string();
+        let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let align = DIRECT_IO_ALIGNMENT as u64;
+        let mut file_offset: u64 = if existing_len == 0 {
+            0
+        } else {
+            existing_len.div_ceil(align) * align
+        };
+
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .read(true)
             .dma_open(&path)
             .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        let mut file_offset: u64 = 0;
+        let mut last_sync = Instant::now();
+        let mut dirty_since_sync = false;
 
         loop {
-            // Drain all available commands from the in-memory staging queue
             let count = aof.drain_to_aligned_buffer(&mut buffer);
 
             if count > 0 {
-                // Pad to 4096-byte Direct I/O boundary
                 let aligned_bytes = buffer.pad_to_alignment();
                 let slice = buffer.as_slice();
 
-                // Allocate a Glommio DmaBuffer matching the aligned write
                 let mut dma_buf = file.alloc_dma_buffer(aligned_bytes);
                 dma_buf.as_bytes_mut()[..aligned_bytes].copy_from_slice(&slice[..aligned_bytes]);
 
-                // Asynchronous non-blocking write to NVMe/SSD via io_uring submission queue
                 file.write_at(dma_buf, file_offset)
                     .await
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
 
                 file_offset += aligned_bytes as u64;
                 *aof.total_bytes_written.borrow_mut() += aligned_bytes as u64;
-
+                dirty_since_sync = true;
                 buffer.clear();
 
-                if aof.sync_mode() == AofSyncMode::Always {
+                if aof.sync_mode() == AofSyncMode::Always
+                    || (aof.sync_mode() == AofSyncMode::EverySec
+                        && last_sync.elapsed() >= Duration::from_secs(1))
+                {
                     file.fdatasync()
                         .await
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    dirty_since_sync = false;
+                    last_sync = Instant::now();
                 }
             } else {
-                // Sleep cooperatively when idle instead of spinning 100% CPU
+                if dirty_since_sync
+                    && aof.sync_mode() == AofSyncMode::EverySec
+                    && last_sync.elapsed() >= Duration::from_secs(1)
+                {
+                    file.fdatasync()
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    dirty_since_sync = false;
+                    last_sync = Instant::now();
+                }
                 glommio::timer::Timer::new(std::time::Duration::from_millis(5)).await;
             }
         }
@@ -835,7 +1280,7 @@ mod tests {
         let mut buf = AlignedBuffer::new(DEFAULT_AOF_BUFFER_CAPACITY);
         let drained = aof.drain_to_aligned_buffer(&mut buf);
         assert!(drained > 0);
-        assert!(buf.len() > 0);
+        assert!(!buf.is_empty());
     }
 
     #[test]

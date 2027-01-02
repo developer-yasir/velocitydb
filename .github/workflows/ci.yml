@@ -1,49 +1,70 @@
-name: Rust CI
+name: CI & Pre-Built Release
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ main ]
 
 permissions:
   contents: write
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  test:
-    runs-on: ubuntu-22.04
+  test-and-release:
+    runs-on: ubuntu-24.04
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check || true
-      - name: Run unit and integration tests
+          components: clippy
+
+      - name: Setup Node.js for Studio verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Clippy lint check (all targets, deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run library unit tests
+        run: cargo test --lib
+
+      - name: Run Studio API integration tests
+        run: cargo test --test studio_api_test
+
+      - name: Run concurrency & latency stress tests
         run: |
-          cargo test --lib
-          cargo test --test studio_api_test
           cargo test --test stress_test
-      - name: Build release binary
-        run: cargo build --release --bin velocitydb
-      - name: Package release binary
+          cargo test --test advanced_stress_test
+          cargo test --release --test enterprise_stress_test
+
+      - name: Verify Studio Next.js build
+        working-directory: studio
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build & package Linux x86_64 release binary
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         run: |
-          mkdir -p dist
+          cargo build --release --bin velocitydb
           strip target/release/velocitydb
-          cp target/release/velocitydb dist/
-          tar -czf velocitydb-linux-x86_64.tar.gz -C dist velocitydb
+          tar -czvf velocitydb-linux-x86_64.tar.gz -C target/release velocitydb
           sha256sum velocitydb-linux-x86_64.tar.gz > velocitydb-linux-x86_64.tar.gz.sha256
-      - name: Publish rolling latest release
+
+      - name: Publish pre-built binary to latest release
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Latest Pre-built Binary (Linux x86_64)
-          files: |
-            velocitydb-linux-x86_64.tar.gz
-            velocitydb-linux-x86_64.tar.gz.sha256
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest velocitydb-linux-x86_64.tar.gz velocitydb-linux-x86_64.tar.gz.sha256 --clobber
+          else
+            gh release create latest velocitydb-linux-x86_64.tar.gz velocitydb-linux-x86_64.tar.gz.sha256 \
+              --title "VelocityDB Latest Pre-Built Binary" \
+              --notes "Automated verified Linux x86_64 release build from main (${{ github.sha }})."
+          fi

@@ -522,8 +522,11 @@ impl ReplicationHub {
     }
 }
 
+/// Paired SPSC channel endpoints for replica replication streaming.
+pub type ReplicaChannel = (LocalSender<Rc<[u8]>>, LocalReceiver<Rc<[u8]>>);
+
 /// Creates a new paired channel for a replica connection.
-pub fn replica_channel(capacity: usize) -> (LocalSender<Rc<[u8]>>, LocalReceiver<Rc<[u8]>>) {
+pub fn replica_channel(capacity: usize) -> ReplicaChannel {
     pubsub::local_channel::<Rc<[u8]>>(capacity)
 }
 

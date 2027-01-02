@@ -225,7 +225,7 @@ impl<'a> Iterator for CommandArgs<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Array(iter) => {
-                while let Some(frame) = iter.next() {
+                for frame in iter.by_ref() {
                     match frame {
                         RespFrame::BulkString(s) | RespFrame::SimpleString(s) => return Some(s),
                         _ => {}
@@ -263,11 +263,24 @@ pub fn parse(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
     }
 }
 
+#[inline(always)]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+    let limit = haystack.len().min(16);
+    let mut pos = 0usize;
+    while pos + 1 < limit {
+        if haystack[pos] == b'\r' && haystack[pos + 1] == b'\n' {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    memmem::find(haystack, b"\r\n")
+}
+
 /// Parses a Simple String: `+<content>\r\n`
 #[inline]
 fn parse_simple_string(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
     let line_content = &src[1..];
-    let crlf = memmem::find(line_content, b"\r\n").ok_or(ParseError::Incomplete)?;
+    let crlf = find_crlf(line_content).ok_or(ParseError::Incomplete)?;
     let slice = &line_content[..crlf];
     let consumed = 1 + crlf + 2;
     Ok((RespFrame::SimpleString(slice), consumed))
@@ -277,7 +290,7 @@ fn parse_simple_string(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError>
 #[inline]
 fn parse_error(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
     let line_content = &src[1..];
-    let crlf = memmem::find(line_content, b"\r\n").ok_or(ParseError::Incomplete)?;
+    let crlf = find_crlf(line_content).ok_or(ParseError::Incomplete)?;
     let slice = &line_content[..crlf];
     let consumed = 1 + crlf + 2;
     Ok((RespFrame::Error(slice), consumed))
@@ -287,7 +300,7 @@ fn parse_error(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
 #[inline]
 fn parse_integer(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
     let line_content = &src[1..];
-    let crlf = memmem::find(line_content, b"\r\n").ok_or(ParseError::Incomplete)?;
+    let crlf = find_crlf(line_content).ok_or(ParseError::Incomplete)?;
     let int_slice = &line_content[..crlf];
     let val = parse_i64(int_slice)?;
     let consumed = 1 + crlf + 2;
@@ -298,7 +311,7 @@ fn parse_integer(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
 #[inline]
 fn parse_bulk_string(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
     let line_content = &src[1..];
-    let crlf = memmem::find(line_content, b"\r\n").ok_or(ParseError::Incomplete)?;
+    let crlf = find_crlf(line_content).ok_or(ParseError::Incomplete)?;
     let len_slice = &line_content[..crlf];
     let len = parse_i64(len_slice)?;
 
@@ -340,7 +353,7 @@ fn parse_bulk_string(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
 #[inline]
 fn parse_array(src: &[u8]) -> Result<(RespFrame<'_>, usize), ParseError> {
     let line_content = &src[1..];
-    let crlf = memmem::find(line_content, b"\r\n").ok_or(ParseError::Incomplete)?;
+    let crlf = find_crlf(line_content).ok_or(ParseError::Incomplete)?;
     let count_slice = &line_content[..crlf];
     let count_i64 = parse_i64(count_slice)?;
 

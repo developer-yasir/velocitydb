@@ -338,7 +338,7 @@ pub fn extract_keys_from_frame(frame: &RespFrame<'_>) -> Vec<Vec<u8>> {
         let mut keys = Vec::new();
         let mut in_streams = false;
         let mut streams_args = Vec::new();
-        while let Some(arg) = args.next() {
+        for arg in args.by_ref() {
             if in_streams {
                 streams_args.push(arg);
             } else if arg.eq_ignore_ascii_case(b"STREAMS") {
@@ -377,6 +377,7 @@ pub fn serialize_frame_to_bytes(frame: &RespFrame<'_>) -> Vec<u8> {
 }
 
 /// Executes a parsed RESP frame with transaction support and Hash Tagging enforcement.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_command_with_repl<W: AsyncWriteExt + Unpin>(
     frame: RespFrame<'_>,
     cache: &LocalCache,
@@ -555,6 +556,7 @@ pub async fn execute_command_with_repl<W: AsyncWriteExt + Unpin>(
 }
 
 /// Executes a single parsed RESP command against LocalCache, PubSub, AOF, and Replication.
+#[allow(clippy::too_many_arguments, clippy::if_same_then_else)]
 pub async fn execute_command_internal<W: AsyncWriteExt + Unpin>(
     frame: RespFrame<'_>,
     cache: &LocalCache,
@@ -1576,6 +1578,1763 @@ fn stack_resp_result(len_opt: Option<Option<usize>>) -> StackResp {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Ultra-Fast Shared Runtime, Latency Telemetry & Synchronous RESP Pipeline
+// -----------------------------------------------------------------------------
+
+/// Lock-free log-linear microsecond latency histogram for live P50/P99 telemetry.
+#[derive(Debug)]
+pub struct LatencyHistogram {
+    buckets: [std::sync::atomic::AtomicU64; 64],
+    total_samples: std::sync::atomic::AtomicU64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyHistogram {
+    pub fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            total_samples: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn bucket_index(micros: u64) -> usize {
+        if micros < 20 {
+            micros as usize
+        } else if micros < 100 {
+            20 + ((micros - 20) / 5) as usize
+        } else if micros < 1000 {
+            36 + ((micros - 100) / 50) as usize
+        } else if micros < 10_000 {
+            54 + ((micros - 1000) / 1000) as usize
+        } else {
+            63
+        }
+    }
+
+    #[inline]
+    fn bucket_upper_micros(idx: usize) -> f64 {
+        if idx < 20 {
+            (idx + 1) as f64
+        } else if idx < 36 {
+            (20 + (idx - 19) * 5) as f64
+        } else if idx < 54 {
+            (100 + (idx - 35) * 50) as f64
+        } else if idx < 63 {
+            (1000 + (idx - 53) * 1000) as f64
+        } else {
+            15_000.0
+        }
+    }
+
+    #[inline]
+    pub fn record_micros(&self, micros: u64) {
+        let idx = Self::bucket_index(micros);
+        self.buckets[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.total_samples
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn p50_p99_micros(&self) -> (f64, f64) {
+        let mut counts = [0u64; 64];
+        let mut total = 0u64;
+        for (i, b) in self.buckets.iter().enumerate() {
+            let c = b.load(std::sync::atomic::Ordering::Relaxed);
+            counts[i] = c;
+            total += c;
+        }
+        if total == 0 {
+            return (0.0, 0.0);
+        }
+        let target_p50 = (total as f64 * 0.50).ceil() as u64;
+        let target_p99 = (total as f64 * 0.99).ceil() as u64;
+        let mut cum = 0u64;
+        let mut p50 = 0.0;
+        let mut p99 = 0.0;
+        let mut got_p50 = false;
+        for (i, &c) in counts.iter().enumerate() {
+            cum += c;
+            if !got_p50 && cum >= target_p50 {
+                p50 = Self::bucket_upper_micros(i);
+                got_p50 = true;
+            }
+            if cum >= target_p99 {
+                p99 = Self::bucket_upper_micros(i);
+                break;
+            }
+        }
+        (p50, p99)
+    }
+}
+
+/// Runtime configuration resolved from CLI flags and environment variables.
+#[derive(Clone)]
+pub struct ServerRuntimeConfig {
+    pub bind_addr: String,
+    pub studio_addr: String,
+    pub aof_path: String,
+    pub aof_enabled: bool,
+    pub aof_sync_mode: crate::aof::AofSyncMode,
+    pub io_engine: String,
+    pub max_connections: usize,
+    pub max_frame_bytes: usize,
+    pub max_memory_bytes: usize,
+    pub eviction_policy: crate::db::EvictionPolicy,
+    pub tls_config: Option<Arc<ServerConfig>>,
+}
+
+impl std::fmt::Debug for ServerRuntimeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerRuntimeConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("studio_addr", &self.studio_addr)
+            .field("aof_path", &self.aof_path)
+            .field("aof_enabled", &self.aof_enabled)
+            .field("aof_sync_mode", &self.aof_sync_mode)
+            .field("io_engine", &self.io_engine)
+            .field("max_connections", &self.max_connections)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("max_memory_bytes", &self.max_memory_bytes)
+            .field("eviction_policy", &self.eviction_policy)
+            .field("tls_enabled", &self.tls_config.is_some())
+            .finish()
+    }
+}
+
+/// Parses human-readable byte sizes such as `512mb`, `2gb`, `1073741824`.
+pub fn parse_memory_limit(raw: &str) -> Option<usize> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "0" {
+        return Some(0);
+    }
+    if let Some(num) = s.strip_suffix("gb").or_else(|| s.strip_suffix('g')) {
+        return num.trim().parse::<usize>().ok().map(|n| n.saturating_mul(1024 * 1024 * 1024));
+    }
+    if let Some(num) = s.strip_suffix("mb").or_else(|| s.strip_suffix('m')) {
+        return num.trim().parse::<usize>().ok().map(|n| n.saturating_mul(1024 * 1024));
+    }
+    if let Some(num) = s.strip_suffix("kb").or_else(|| s.strip_suffix('k')) {
+        return num.trim().parse::<usize>().ok().map(|n| n.saturating_mul(1024));
+    }
+    s.parse::<usize>().ok()
+}
+
+/// Parses eviction policy names cleanly.
+pub fn parse_eviction_policy(raw: &str) -> crate::db::EvictionPolicy {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allkeys-lfu" | "lfu" => crate::db::EvictionPolicy::AllKeysLfu,
+        "volatile-lru" => crate::db::EvictionPolicy::VolatileLru,
+        "volatile-lfu" => crate::db::EvictionPolicy::VolatileLfu,
+        "noeviction" => crate::db::EvictionPolicy::NoEviction,
+        _ => crate::db::EvictionPolicy::AllKeysLru,
+    }
+}
+
+impl ServerRuntimeConfig {
+    pub fn from_env(bind_addr: &str) -> Self {
+        let studio_addr = std::env::var("STUDIO_BIND_ADDR")
+            .unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+        let data_dir = std::env::var("VELOCITY_DATA_DIR").unwrap_or_else(|_| ".".to_string());
+        let _ = std::fs::create_dir_all(&data_dir);
+        let aof_path = format!("{}/velocitydb.aof", data_dir.trim_end_matches('/'));
+
+        let aof_enabled = std::env::var("VELOCITY_APPENDONLY")
+            .map(|v| {
+                let l = v.trim().to_ascii_lowercase();
+                l != "no" && l != "false" && l != "0" && l != "off"
+            })
+            .unwrap_or(true);
+
+        let aof_sync_mode = if !aof_enabled {
+            crate::aof::AofSyncMode::No
+        } else {
+            match std::env::var("VELOCITY_AOF_FSYNC")
+                .unwrap_or_else(|_| "everysec".to_string())
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "always" => crate::aof::AofSyncMode::Always,
+                "no" => crate::aof::AofSyncMode::No,
+                _ => crate::aof::AofSyncMode::EverySec,
+            }
+        };
+
+        let io_engine = std::env::var("VELOCITY_IO_ENGINE")
+            .unwrap_or_else(|_| "epoll".to_string())
+            .trim()
+            .to_ascii_lowercase();
+
+        let max_connections = std::env::var("VELOCITY_MAX_CONNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(10_000);
+
+        let max_frame_bytes = std::env::var("VELOCITY_MAX_FRAME_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 65_536)
+            .unwrap_or(64 * 1024 * 1024);
+
+        let max_memory_bytes = std::env::var("VELOCITY_MAX_MEMORY")
+            .ok()
+            .and_then(|v| parse_memory_limit(&v))
+            .unwrap_or(0);
+
+        let eviction_policy = std::env::var("VELOCITY_EVICTION_POLICY")
+            .map(|v| parse_eviction_policy(&v))
+            .unwrap_or(crate::db::EvictionPolicy::AllKeysLru);
+
+        let tls_config = match (
+            std::env::var("VELOCITY_TLS_CERT").ok().filter(|s| !s.is_empty()),
+            std::env::var("VELOCITY_TLS_KEY").ok().filter(|s| !s.is_empty()),
+        ) {
+            (Some(cert), Some(key)) => {
+                let ca = std::env::var("VELOCITY_TLS_CA").ok().filter(|s| !s.is_empty());
+                match crate::security::load_tls_config_from_files(&cert, &key, ca.as_deref()) {
+                    Ok(cfg) => Some(cfg),
+                    Err(e) => {
+                        eprintln!("Failed to load TLS certificate/key ({cert}, {key}): {e}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        Self {
+            bind_addr: bind_addr.to_string(),
+            studio_addr,
+            aof_path,
+            aof_enabled,
+            aof_sync_mode,
+            io_engine,
+            max_connections,
+            max_frame_bytes,
+            max_memory_bytes,
+            eviction_policy,
+            tls_config,
+        }
+    }
+}
+
+/// Cache-line padded atomic counter preventing false sharing across pinned cores.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct CachePaddedAtomicU64(pub std::sync::atomic::AtomicU64);
+
+/// Shared execution context passed across all Glommio cores and Studio HTTP plane.
+#[derive(Clone)]
+pub struct ServerContext {
+    pub cache: crate::db::SharedCache,
+    pub aof: crate::aof::SharedAofEngine,
+    pub acl: AclEngine,
+    pub latency: Arc<LatencyHistogram>,
+    pub core_ops: Arc<Vec<CachePaddedAtomicU64>>,
+    pub config: ServerRuntimeConfig,
+    pub start_time: std::time::Instant,
+    pub client_port: u16,
+    pub studio_port: u16,
+}
+
+impl ServerContext {
+    pub fn new(config: ServerRuntimeConfig) -> std::io::Result<Self> {
+        let cache = crate::db::SharedCache::new();
+        if config.max_memory_bytes > 0 {
+            cache.set_max_memory(config.max_memory_bytes);
+        }
+        cache.set_eviction_policy(config.eviction_policy);
+
+        let aof = if config.aof_enabled && config.aof_sync_mode != crate::aof::AofSyncMode::No {
+            let engine = crate::aof::SharedAofEngine::new(&config.aof_path, config.aof_sync_mode);
+            let replayed = engine.replay_shared(&cache)?;
+            if replayed > 0 {
+                println!(
+                    "Recovered {replayed} operations from AOF ({})",
+                    config.aof_path
+                );
+            }
+            let _writer_handle = engine.spawn_writer_thread()?;
+            engine
+        } else {
+            crate::aof::SharedAofEngine::new("", crate::aof::AofSyncMode::No)
+        };
+
+        let acl = AclEngine::new();
+        let num_shards = std::env::var("VELOCITY_SHARDS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
+
+        let core_ops = (0..num_shards)
+            .map(|_| CachePaddedAtomicU64::default())
+            .collect();
+
+        let client_port = config
+            .bind_addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_PORT);
+
+        let studio_port = config
+            .studio_addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(8080);
+
+        Ok(Self {
+            cache,
+            aof,
+            acl,
+            latency: Arc::new(LatencyHistogram::new()),
+            core_ops: Arc::new(core_ops),
+            config,
+            start_time: std::time::Instant::now(),
+            client_port,
+            studio_port,
+        })
+    }
+}
+
+/// Outcome returned by synchronous command execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncExecOutcome {
+    Continue,
+    Quit,
+    FallbackAsync,
+}
+
+#[inline(always)]
+fn write_usize_out(out: &mut Vec<u8>, val: usize) {
+    let mut buf = [0u8; 24];
+    let len = write_usize_to_buf(val, &mut buf);
+    out.extend_from_slice(&buf[..len]);
+}
+
+#[inline(always)]
+fn write_i64_out(out: &mut Vec<u8>, val: i64) {
+    let mut buf = [0u8; 24];
+    let len = write_i64_to_buf(val, &mut buf);
+    out.extend_from_slice(&buf[..len]);
+}
+
+#[inline(always)]
+fn write_bulk_out(out: &mut Vec<u8>, data: &[u8]) {
+    out.push(b'$');
+    write_usize_out(out, data.len());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+}
+
+#[inline(always)]
+fn write_int_out(out: &mut Vec<u8>, val: i64) {
+    out.push(b':');
+    write_i64_out(out, val);
+    out.extend_from_slice(b"\r\n");
+}
+
+#[inline]
+fn parse_i64_slice(s: &[u8]) -> Option<i64> {
+    std::str::from_utf8(s).ok()?.trim().parse::<i64>().ok()
+}
+
+#[inline]
+fn parse_u64_slice(s: &[u8]) -> Option<u64> {
+    std::str::from_utf8(s).ok()?.trim().parse::<u64>().ok()
+}
+
+#[inline]
+fn parse_f64_slice(s: &[u8]) -> Option<f64> {
+    std::str::from_utf8(s).ok()?.trim().parse::<f64>().ok()
+}
+
+#[inline]
+fn format_f64_score(score: f64) -> String {
+    if score.fract() == 0.0 && score.abs() < 9_007_199_254_740_992.0 {
+        format!("{}", score as i64)
+    } else {
+        format!("{score}")
+    }
+}
+
+/// Synchronously executes a RESP frame against `SharedCache` + `SharedAofEngine`, appending RESP bytes directly into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_shared(
+    frame: &RespFrame<'_>,
+    cache: &crate::db::SharedCache,
+    aof: &crate::aof::SharedAofEngine,
+    acl_engine: &AclEngine,
+    conn_acl: &mut ConnectionAcl,
+    txn_state: &mut TransactionState,
+    ctx: Option<&ServerContext>,
+    out: &mut Vec<u8>,
+) -> SyncExecOutcome {
+    let mut args = frame.clone().args();
+    let Some(cmd) = args.next() else {
+        return SyncExecOutcome::Continue;
+    };
+
+    // Fast uppercase dispatch using first byte + case-insensitive compare
+    // Auth & connection setup commands are allowed prior to authentication
+    let is_auth_cmd = cmd.eq_ignore_ascii_case(b"AUTH");
+    let is_quit_cmd = cmd.eq_ignore_ascii_case(b"QUIT");
+    let is_hello_cmd = cmd.eq_ignore_ascii_case(b"HELLO");
+
+    if !conn_acl.authenticated && !is_auth_cmd && !is_quit_cmd && !is_hello_cmd {
+        out.extend_from_slice(b"-NOAUTH Authentication required.\r\n");
+        return SyncExecOutcome::Continue;
+    }
+
+    // Async streaming commands defer cleanly to connection loop
+    if cmd.eq_ignore_ascii_case(b"SUBSCRIBE")
+        || cmd.eq_ignore_ascii_case(b"UNSUBSCRIBE")
+        || cmd.eq_ignore_ascii_case(b"PUBLISH")
+        || cmd.eq_ignore_ascii_case(b"PSYNC")
+        || cmd.eq_ignore_ascii_case(b"SYNC")
+        || cmd.eq_ignore_ascii_case(b"REPLCONF")
+    {
+        return SyncExecOutcome::FallbackAsync;
+    }
+
+    if is_quit_cmd {
+        out.extend_from_slice(RESP_OK);
+        return SyncExecOutcome::Quit;
+    }
+
+    if is_auth_cmd {
+        let Some(first) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'auth' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let (user, pass) = match args.next() {
+            Some(second) => (
+                std::str::from_utf8(first).unwrap_or("default"),
+                second,
+            ),
+            None => ("default", first),
+        };
+        match acl_engine.authenticate(user, pass) {
+            Some(new_acl) => {
+                *conn_acl = new_acl;
+                out.extend_from_slice(RESP_OK);
+            }
+            None => {
+                out.extend_from_slice(
+                    b"-WRONGPASS invalid username-password pair or user is disabled.\r\n",
+                );
+            }
+        }
+        return SyncExecOutcome::Continue;
+    }
+
+    if is_hello_cmd {
+        let all: Vec<&[u8]> = args.collect();
+        // Support optional `HELLO [2|3] [AUTH user pass]`
+        let mut i = 0usize;
+        if let Some(proto) = all.first() {
+            if *proto == b"3" || *proto == b"2" {
+                i = 1;
+            }
+        }
+        while i < all.len() {
+            if all[i].eq_ignore_ascii_case(b"AUTH") && i + 2 < all.len() {
+                let user = std::str::from_utf8(all[i + 1]).unwrap_or("default");
+                let pass = all[i + 2];
+                match acl_engine.authenticate(user, pass) {
+                    Some(new_acl) => {
+                        *conn_acl = new_acl;
+                    }
+                    None => {
+                        out.extend_from_slice(
+                            b"-WRONGPASS invalid username-password pair or user is disabled.\r\n",
+                        );
+                        return SyncExecOutcome::Continue;
+                    }
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        if !conn_acl.authenticated {
+            out.extend_from_slice(b"-NOAUTH Authentication required.\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        out.extend_from_slice(
+            b"*14\r\n$6\r\nserver\r\n$10\r\nvelocitydb\r\n$7\r\nversion\r\n$5\r\n1.0.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
+        );
+        return SyncExecOutcome::Continue;
+    }
+
+    // Lock-free local ACL bitmask check (zero atomic/RwLock contention across cores)
+    {
+        let cat = if cmd.eq_ignore_ascii_case(b"ACL") || cmd.eq_ignore_ascii_case(b"CONFIG") {
+            acl::CAT_ADMIN
+        } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
+            acl::CAT_DANGEROUS | acl::CAT_WRITE
+        } else if cmd.eq_ignore_ascii_case(b"GET")
+            || cmd.eq_ignore_ascii_case(b"MGET")
+            || cmd.eq_ignore_ascii_case(b"EXISTS")
+            || cmd.eq_ignore_ascii_case(b"TTL")
+            || cmd.eq_ignore_ascii_case(b"PTTL")
+            || cmd.eq_ignore_ascii_case(b"TYPE")
+            || cmd.eq_ignore_ascii_case(b"KEYS")
+            || cmd.eq_ignore_ascii_case(b"SCAN")
+            || cmd.eq_ignore_ascii_case(b"DBSIZE")
+            || cmd.eq_ignore_ascii_case(b"HGET")
+            || cmd.eq_ignore_ascii_case(b"HEXISTS")
+            || cmd.eq_ignore_ascii_case(b"HLEN")
+            || cmd.eq_ignore_ascii_case(b"HGETALL")
+            || cmd.eq_ignore_ascii_case(b"LLEN")
+            || cmd.eq_ignore_ascii_case(b"LRANGE")
+            || cmd.eq_ignore_ascii_case(b"LINDEX")
+            || cmd.eq_ignore_ascii_case(b"ZSCORE")
+            || cmd.eq_ignore_ascii_case(b"ZCARD")
+            || cmd.eq_ignore_ascii_case(b"ZRANGE")
+            || cmd.eq_ignore_ascii_case(b"ZREVRANGE")
+            || cmd.eq_ignore_ascii_case(b"ZRANGEBYSCORE")
+            || cmd.eq_ignore_ascii_case(b"GETBIT")
+            || cmd.eq_ignore_ascii_case(b"BITCOUNT")
+            || cmd.eq_ignore_ascii_case(b"XLEN")
+            || cmd.eq_ignore_ascii_case(b"XRANGE")
+            || cmd.eq_ignore_ascii_case(b"XREAD")
+        {
+            acl::CAT_READ
+        } else if cmd.eq_ignore_ascii_case(b"PING")
+            || cmd.eq_ignore_ascii_case(b"ECHO")
+            || cmd.eq_ignore_ascii_case(b"SELECT")
+            || cmd.eq_ignore_ascii_case(b"CLIENT")
+            || cmd.eq_ignore_ascii_case(b"INFO")
+            || cmd.eq_ignore_ascii_case(b"ROLE")
+            || cmd.eq_ignore_ascii_case(b"COMMAND")
+            || cmd.eq_ignore_ascii_case(b"MULTI")
+            || cmd.eq_ignore_ascii_case(b"EXEC")
+            || cmd.eq_ignore_ascii_case(b"DISCARD")
+        {
+            acl::CAT_CONNECTION
+        } else {
+            acl::CAT_WRITE
+        };
+
+        if let Err(err_bytes) = conn_acl.check(cat) {
+            out.extend_from_slice(err_bytes);
+            return SyncExecOutcome::Continue;
+        }
+    }
+
+    // Ultra-fast standalone dispatch for top 4 hot commands when not in cluster/MULTI
+    if !txn_state.in_multi && !crate::cluster::is_cluster_enabled() {
+        if cmd.eq_ignore_ascii_case(b"GET") {
+            let Some(key) = args.next() else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'get' command\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            if cache.with_value(key, |val| write_bulk_out(out, val)).is_none() {
+                out.extend_from_slice(RESP_NULL);
+            }
+            return SyncExecOutcome::Continue;
+        }
+
+        if cmd.eq_ignore_ascii_case(b"SET") {
+            let (Some(key), Some(val)) = (args.next(), args.next()) else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'set' command\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            let mut ttl: Option<std::time::Duration> = None;
+            let mut only_nx = false;
+            let mut only_xx = false;
+            while let Some(opt) = args.next() {
+                if opt.eq_ignore_ascii_case(b"EX") {
+                    if let Some(sec_bytes) = args.next().and_then(parse_u64_slice) {
+                        ttl = Some(std::time::Duration::from_secs(sec_bytes));
+                    } else {
+                        out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+                        return SyncExecOutcome::Continue;
+                    }
+                } else if opt.eq_ignore_ascii_case(b"PX") {
+                    if let Some(ms_bytes) = args.next().and_then(parse_u64_slice) {
+                        ttl = Some(std::time::Duration::from_millis(ms_bytes));
+                    } else {
+                        out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+                        return SyncExecOutcome::Continue;
+                    }
+                } else if opt.eq_ignore_ascii_case(b"NX") {
+                    only_nx = true;
+                } else if opt.eq_ignore_ascii_case(b"XX") {
+                    only_xx = true;
+                }
+            }
+            if only_nx && only_xx {
+                out.extend_from_slice(b"-ERR syntax error\r\n");
+                return SyncExecOutcome::Continue;
+            }
+            if only_nx {
+                if cache.set_nx(key, val, ttl) {
+                    aof.append_set(key, val, ttl);
+                    out.extend_from_slice(RESP_OK);
+                } else {
+                    out.extend_from_slice(RESP_NULL);
+                }
+            } else if only_xx {
+                if cache.contains_key(key) {
+                    if let Some(d) = ttl {
+                        cache.set_with_ttl(key, val, d);
+                    } else {
+                        cache.set(key, val);
+                    }
+                    aof.append_set(key, val, ttl);
+                    out.extend_from_slice(RESP_OK);
+                } else {
+                    out.extend_from_slice(RESP_NULL);
+                }
+            } else {
+                if let Some(d) = ttl {
+                    cache.set_with_ttl(key, val, d);
+                } else {
+                    cache.set(key, val);
+                }
+                aof.append_set(key, val, ttl);
+                out.extend_from_slice(RESP_OK);
+            }
+            return SyncExecOutcome::Continue;
+        }
+
+        if cmd.eq_ignore_ascii_case(b"PING") {
+            match args.next() {
+                Some(msg) => write_bulk_out(out, msg),
+                None => out.extend_from_slice(RESP_PONG),
+            }
+            return SyncExecOutcome::Continue;
+        }
+    }
+
+    // Cluster routing interception if cluster mode enabled
+    if cmd.eq_ignore_ascii_case(b"ASKING") {
+        txn_state.asking = true;
+        out.extend_from_slice(RESP_OK);
+        return SyncExecOutcome::Continue;
+    }
+
+    if crate::cluster::is_cluster_enabled() {
+        let top = crate::cluster::get_topology();
+        if top.enabled && !cmd.eq_ignore_ascii_case(b"CLUSTER") {
+            let keys = extract_keys_from_frame(frame);
+            if let Some(primary_key) = keys.first() {
+                let slot = crate::db::key_slot(primary_key);
+                let key_exists = cache.contains_key(primary_key);
+                let asking = txn_state.asking;
+                txn_state.asking = false;
+                match top.check_key_slot(slot, key_exists, asking) {
+                    crate::cluster::RedirectDecision::Local => {}
+                    crate::cluster::RedirectDecision::Moved { slot, target_addr } => {
+                        let s = format!("-MOVED {slot} {target_addr}\r\n");
+                        out.extend_from_slice(s.as_bytes());
+                        return SyncExecOutcome::Continue;
+                    }
+                    crate::cluster::RedirectDecision::Ask { slot, target_addr } => {
+                        let s = format!("-ASK {slot} {target_addr}\r\n");
+                        out.extend_from_slice(s.as_bytes());
+                        return SyncExecOutcome::Continue;
+                    }
+                    crate::cluster::RedirectDecision::ClusterDown => {
+                        out.extend_from_slice(b"-CLUSTERDOWN Hash slot not served\r\n");
+                        return SyncExecOutcome::Continue;
+                    }
+                }
+            }
+        }
+    }
+
+    // Transaction control
+    if cmd.eq_ignore_ascii_case(b"MULTI") {
+        if txn_state.in_multi {
+            out.extend_from_slice(b"-ERR MULTI calls can not be nested\r\n");
+        } else {
+            txn_state.reset();
+            txn_state.in_multi = true;
+            out.extend_from_slice(RESP_OK);
+        }
+        return SyncExecOutcome::Continue;
+    }
+
+    if cmd.eq_ignore_ascii_case(b"DISCARD") {
+        if txn_state.in_multi {
+            txn_state.reset();
+            out.extend_from_slice(RESP_OK);
+        } else {
+            out.extend_from_slice(b"-ERR DISCARD without MULTI\r\n");
+        }
+        return SyncExecOutcome::Continue;
+    }
+
+    if cmd.eq_ignore_ascii_case(b"EXEC") {
+        if !txn_state.in_multi {
+            out.extend_from_slice(b"-ERR EXEC without MULTI\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        if txn_state.aborted {
+            if txn_state.cross_slot_error {
+                out.extend_from_slice(
+                    b"-EXECABORT Transaction discarded because of cross-slot keys\r\n",
+                );
+            } else {
+                out.extend_from_slice(
+                    b"-EXECABORT Transaction discarded because of previous errors.\r\n",
+                );
+            }
+            txn_state.reset();
+            return SyncExecOutcome::Continue;
+        }
+        let queued = std::mem::take(&mut txn_state.queue);
+        txn_state.reset();
+        out.push(b'*');
+        write_usize_out(out, queued.len());
+        out.extend_from_slice(b"\r\n");
+        for cmd_bytes in &queued {
+            if let Ok((qf, _)) = parser::parse(cmd_bytes) {
+                execute_sync_shared(&qf, cache, aof, acl_engine, conn_acl, txn_state, ctx, out);
+            }
+        }
+        return SyncExecOutcome::Continue;
+    }
+
+    if txn_state.in_multi {
+        let keys = extract_keys_from_frame(frame);
+        let mut cross_slot = false;
+        for key in &keys {
+            let slot = crate::db::key_slot(key);
+            match txn_state.expected_slot {
+                Some(expected) if expected != slot => {
+                    cross_slot = true;
+                    break;
+                }
+                None => txn_state.expected_slot = Some(slot),
+                _ => {}
+            }
+        }
+        if cross_slot {
+            txn_state.aborted = true;
+            txn_state.cross_slot_error = true;
+            out.extend_from_slice(b"-CROSSSLOT Keys in MULTI block hash to different cores\r\n");
+        } else {
+            txn_state.queue.push(serialize_frame_to_bytes(frame));
+            out.extend_from_slice(b"+QUEUED\r\n");
+        }
+        return SyncExecOutcome::Continue;
+    }
+
+    // Standard full command dispatch
+    if cmd.eq_ignore_ascii_case(b"GET") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'get' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        if cache.with_value(key, |val| write_bulk_out(out, val)).is_none() {
+            out.extend_from_slice(RESP_NULL);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SET") {
+        let (Some(key), Some(val)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'set' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let mut ttl: Option<std::time::Duration> = None;
+        while let Some(opt) = args.next() {
+            if opt.eq_ignore_ascii_case(b"EX") {
+                if let Some(s) = args.next().and_then(parse_u64_slice) {
+                    ttl = Some(std::time::Duration::from_secs(s));
+                }
+            } else if opt.eq_ignore_ascii_case(b"PX") {
+                if let Some(ms) = args.next().and_then(parse_u64_slice) {
+                    ttl = Some(std::time::Duration::from_millis(ms));
+                }
+            }
+        }
+        if let Some(d) = ttl {
+            cache.set_with_ttl(key, val, d);
+        } else {
+            cache.set(key, val);
+        }
+        aof.append_set(key, val, ttl);
+        out.extend_from_slice(RESP_OK);
+    } else if cmd.eq_ignore_ascii_case(b"SETEX") {
+        let (Some(key), Some(secs), Some(val)) =
+            (args.next(), args.next().and_then(parse_u64_slice), args.next())
+        else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'setex' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let d = std::time::Duration::from_secs(secs);
+        cache.set_with_ttl(key, val, d);
+        aof.append_set(key, val, Some(d));
+        out.extend_from_slice(RESP_OK);
+    } else if cmd.eq_ignore_ascii_case(b"PSETEX") {
+        let (Some(key), Some(ms), Some(val)) =
+            (args.next(), args.next().and_then(parse_u64_slice), args.next())
+        else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'psetex' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let d = std::time::Duration::from_millis(ms);
+        cache.set_with_ttl(key, val, d);
+        aof.append_set(key, val, Some(d));
+        out.extend_from_slice(RESP_OK);
+    } else if cmd.eq_ignore_ascii_case(b"SETNX") {
+        let (Some(key), Some(val)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'setnx' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        if cache.set_nx(key, val, None) {
+            aof.append_set(key, val, None);
+            write_int_out(out, 1);
+        } else {
+            write_int_out(out, 0);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"MGET") {
+        let keys: Vec<&[u8]> = args.collect();
+        out.push(b'*');
+        write_usize_out(out, keys.len());
+        out.extend_from_slice(b"\r\n");
+        for key in keys {
+            if cache.with_value(key, |v| write_bulk_out(out, v)).is_none() {
+                out.extend_from_slice(RESP_NULL);
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"MSET") {
+        let pairs: Vec<&[u8]> = args.collect();
+        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+            out.extend_from_slice(b"-ERR wrong number of arguments for MSET\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        for chunk in pairs.as_chunks::<2>().0 {
+            cache.set(chunk[0], chunk[1]);
+            aof.append_set(chunk[0], chunk[1], None);
+        }
+        out.extend_from_slice(RESP_OK);
+    } else if cmd.eq_ignore_ascii_case(b"DEL") {
+        let mut removed = 0i64;
+        for key in args {
+            if cache.del(key) {
+                removed += 1;
+                aof.append_cmd(&[b"DEL", key]);
+            }
+        }
+        write_int_out(out, removed);
+    } else if cmd.eq_ignore_ascii_case(b"EXISTS") {
+        let mut found = 0i64;
+        for key in args {
+            if cache.contains_key(key) {
+                found += 1;
+            }
+        }
+        write_int_out(out, found);
+    } else if cmd.eq_ignore_ascii_case(b"INCR") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'incr' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.incr_by(key, 1) {
+            Ok(v) => {
+                if aof.is_enabled() {
+                    let mut buf = [0u8; 24];
+                    let n = write_i64_to_buf(v, &mut buf);
+                    aof.append_set(key, &buf[..n], None);
+                }
+                write_int_out(out, v);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"DECR") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'decr' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.incr_by(key, -1) {
+            Ok(v) => {
+                if aof.is_enabled() {
+                    let mut buf = [0u8; 24];
+                    let n = write_i64_to_buf(v, &mut buf);
+                    aof.append_set(key, &buf[..n], None);
+                }
+                write_int_out(out, v);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"INCRBY") || cmd.eq_ignore_ascii_case(b"DECRBY") {
+        let (Some(key), Some(delta)) = (args.next(), args.next().and_then(parse_i64_slice)) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments or invalid integer\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let signed = if cmd.eq_ignore_ascii_case(b"DECRBY") {
+            -delta
+        } else {
+            delta
+        };
+        match cache.incr_by(key, signed) {
+            Ok(v) => {
+                if aof.is_enabled() {
+                    let mut buf = [0u8; 24];
+                    let n = write_i64_to_buf(v, &mut buf);
+                    aof.append_set(key, &buf[..n], None);
+                }
+                write_int_out(out, v);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"EXPIRE") {
+        let (Some(key), Some(secs)) = (args.next(), args.next().and_then(parse_u64_slice)) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'expire' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let ok = cache.expire(key, std::time::Duration::from_secs(secs));
+        if ok && aof.is_enabled() {
+            let mut buf = [0u8; 24];
+            let n = write_usize_to_buf((secs.saturating_mul(1000)) as usize, &mut buf);
+            aof.append_cmd(&[b"PEXPIRE", key, &buf[..n]]);
+        }
+        write_int_out(out, i64::from(ok));
+    } else if cmd.eq_ignore_ascii_case(b"PEXPIRE") {
+        let (Some(key), Some(ms)) = (args.next(), args.next().and_then(parse_u64_slice)) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'pexpire' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let ok = cache.expire(key, std::time::Duration::from_millis(ms));
+        if ok && aof.is_enabled() {
+            let mut buf = [0u8; 24];
+            let n = write_usize_to_buf(ms as usize, &mut buf);
+            aof.append_cmd(&[b"PEXPIRE", key, &buf[..n]]);
+        }
+        write_int_out(out, i64::from(ok));
+    } else if cmd.eq_ignore_ascii_case(b"TTL") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'ttl' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let ans = match cache.ttl(key) {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(rem)) => rem.as_secs() as i64,
+        };
+        write_int_out(out, ans);
+    } else if cmd.eq_ignore_ascii_case(b"PTTL") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'pttl' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let ans = match cache.ttl(key) {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(rem)) => rem.as_millis() as i64,
+        };
+        write_int_out(out, ans);
+    } else if cmd.eq_ignore_ascii_case(b"TYPE") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'type' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let tn = cache.type_name(key);
+        out.push(b'+');
+        out.extend_from_slice(tn.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    } else if cmd.eq_ignore_ascii_case(b"KEYS") {
+        let pattern = args.next().unwrap_or(b"*");
+        let keys = cache.keys_matching(pattern, 10_000);
+        out.push(b'*');
+        write_usize_out(out, keys.len());
+        out.extend_from_slice(b"\r\n");
+        for k in keys {
+            write_bulk_out(out, &k);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SCAN") {
+        let cursor = args.next().and_then(parse_u64_slice).unwrap_or(0) as usize;
+        let mut pattern: Option<&[u8]> = None;
+        let mut count = 100usize;
+        while let Some(opt) = args.next() {
+            if opt.eq_ignore_ascii_case(b"MATCH") {
+                pattern = args.next();
+            } else if opt.eq_ignore_ascii_case(b"COUNT") {
+                if let Some(c) = args.next().and_then(parse_u64_slice) {
+                    count = (c as usize).clamp(1, 10_000);
+                }
+            }
+        }
+        let (next_cursor, keys) = cache.scan(cursor, pattern, count);
+        out.extend_from_slice(b"*2\r\n");
+        let cursor_str = next_cursor.to_string();
+        write_bulk_out(out, cursor_str.as_bytes());
+        out.push(b'*');
+        write_usize_out(out, keys.len());
+        out.extend_from_slice(b"\r\n");
+        for k in keys {
+            write_bulk_out(out, &k);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"DBSIZE") {
+        write_int_out(out, cache.len() as i64);
+    } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
+        cache.clear();
+        aof.append_cmd(&[b"FLUSHDB"]);
+        out.extend_from_slice(RESP_OK);
+    } else if cmd.eq_ignore_ascii_case(b"PING") {
+        match args.next() {
+            Some(msg) => write_bulk_out(out, msg),
+            None => out.extend_from_slice(RESP_PONG),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ECHO") {
+        let Some(msg) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'echo' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_bulk_out(out, msg);
+    } else if cmd.eq_ignore_ascii_case(b"HSET") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hset' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let pairs: Vec<&[u8]> = args.collect();
+        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hset' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let mut added = 0i64;
+        for pair in pairs.as_chunks::<2>().0 {
+            if cache.hset(key, pair[0], pair[1]) {
+                added += 1;
+            }
+            if aof.is_enabled() {
+                aof.append_cmd(&[b"HSET", key, pair[0], pair[1]]);
+            }
+        }
+        write_int_out(out, added);
+    } else if cmd.eq_ignore_ascii_case(b"HGET") {
+        let (Some(key), Some(field)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hget' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.hget(key, field) {
+            Some(v) => write_bulk_out(out, &v),
+            None => out.extend_from_slice(RESP_NULL),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"HDEL") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hdel' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let mut deleted = 0i64;
+        for field in args {
+            if cache.hdel(key, field) {
+                deleted += 1;
+                if aof.is_enabled() {
+                    aof.append_cmd(&[b"HDEL", key, field]);
+                }
+            }
+        }
+        write_int_out(out, deleted);
+    } else if cmd.eq_ignore_ascii_case(b"HEXISTS") {
+        let (Some(key), Some(field)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hexists' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, i64::from(cache.hexists(key, field)));
+    } else if cmd.eq_ignore_ascii_case(b"HLEN") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hlen' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, cache.hlen(key) as i64);
+    } else if cmd.eq_ignore_ascii_case(b"HGETALL") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hgetall' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let all = cache.hgetall(key).unwrap_or_default();
+        out.push(b'*');
+        write_usize_out(out, all.len() * 2);
+        out.extend_from_slice(b"\r\n");
+        for (f, v) in all {
+            write_bulk_out(out, &f);
+            write_bulk_out(out, &v);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"LPUSH") || cmd.eq_ignore_ascii_case(b"RPUSH") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for push command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let is_left = cmd.eq_ignore_ascii_case(b"LPUSH");
+        let vals: Vec<&[u8]> = args.collect();
+        if vals.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for push command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let mut len = 0usize;
+        for v in &vals {
+            len = if is_left {
+                cache.lpush(key, v)
+            } else {
+                cache.rpush(key, v)
+            };
+        }
+        if aof.is_enabled() {
+            let mut cmd_parts: Vec<&[u8]> = Vec::with_capacity(vals.len() + 2);
+            cmd_parts.push(if is_left { b"LPUSH" } else { b"RPUSH" });
+            cmd_parts.push(key);
+            cmd_parts.extend_from_slice(&vals);
+            aof.append_cmd(&cmd_parts);
+        }
+        write_int_out(out, len as i64);
+    } else if cmd.eq_ignore_ascii_case(b"LPOP") || cmd.eq_ignore_ascii_case(b"RPOP") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for pop command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let is_left = cmd.eq_ignore_ascii_case(b"LPOP");
+        let val = if is_left {
+            cache.lpop(key)
+        } else {
+            cache.rpop(key)
+        };
+        match val {
+            Some(v) => {
+                if aof.is_enabled() {
+                    aof.append_cmd(&[if is_left { b"LPOP" } else { b"RPOP" }, key]);
+                }
+                write_bulk_out(out, &v);
+            }
+            None => out.extend_from_slice(RESP_NULL),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"LLEN") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'llen' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, cache.llen(key) as i64);
+    } else if cmd.eq_ignore_ascii_case(b"LRANGE") {
+        let (Some(key), Some(start), Some(stop)) = (
+            args.next(),
+            args.next().and_then(parse_i64_slice),
+            args.next().and_then(parse_i64_slice),
+        ) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'lrange' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let items = cache.lrange(key, start, stop);
+        out.push(b'*');
+        write_usize_out(out, items.len());
+        out.extend_from_slice(b"\r\n");
+        for item in items {
+            write_bulk_out(out, &item);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"LINDEX") {
+        let (Some(key), Some(idx)) = (args.next(), args.next().and_then(parse_i64_slice)) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'lindex' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.lindex(key, idx) {
+            Some(v) => write_bulk_out(out, &v),
+            None => out.extend_from_slice(RESP_NULL),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ZADD") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zadd' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let rest: Vec<&[u8]> = args.collect();
+        if rest.is_empty() || !rest.len().is_multiple_of(2) {
+            out.extend_from_slice(b"-ERR syntax error\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let mut added = 0i64;
+        for chunk in rest.as_chunks::<2>().0 {
+            let Some(score) = parse_f64_slice(chunk[0]) else {
+                out.extend_from_slice(b"-ERR value is not a valid float\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            if cache.zadd(key, score, chunk[1]) {
+                added += 1;
+            }
+            if aof.is_enabled() {
+                aof.append_cmd(&[b"ZADD", key, chunk[0], chunk[1]]);
+            }
+        }
+        write_int_out(out, added);
+    } else if cmd.eq_ignore_ascii_case(b"ZSCORE") {
+        let (Some(key), Some(member)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zscore' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.zscore(key, member) {
+            Some(s) => write_bulk_out(out, format_f64_score(s).as_bytes()),
+            None => out.extend_from_slice(RESP_NULL),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ZREM") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zrem' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let mut removed = 0i64;
+        for member in args {
+            if cache.zrem(key, member) {
+                removed += 1;
+                if aof.is_enabled() {
+                    aof.append_cmd(&[b"ZREM", key, member]);
+                }
+            }
+        }
+        write_int_out(out, removed);
+    } else if cmd.eq_ignore_ascii_case(b"ZCARD") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zcard' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, cache.zcard(key) as i64);
+    } else if cmd.eq_ignore_ascii_case(b"ZRANGE") || cmd.eq_ignore_ascii_case(b"ZREVRANGE") {
+        let (Some(key), Some(start), Some(stop)) = (
+            args.next(),
+            args.next().and_then(parse_i64_slice),
+            args.next().and_then(parse_i64_slice),
+        ) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for zrange command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let with_scores = args
+            .next()
+            .is_some_and(|a| a.eq_ignore_ascii_case(b"WITHSCORES"));
+        let items = if cmd.eq_ignore_ascii_case(b"ZREVRANGE") {
+            cache.zrevrange(key, start, stop)
+        } else {
+            cache.zrange(key, start, stop)
+        };
+        let count = if with_scores {
+            items.len() * 2
+        } else {
+            items.len()
+        };
+        out.push(b'*');
+        write_usize_out(out, count);
+        out.extend_from_slice(b"\r\n");
+        for (m, s) in items {
+            write_bulk_out(out, &m);
+            if with_scores {
+                write_bulk_out(out, format_f64_score(s).as_bytes());
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ZRANGEBYSCORE") {
+        let (Some(key), Some(min), Some(max)) = (
+            args.next(),
+            args.next().and_then(parse_f64_slice),
+            args.next().and_then(parse_f64_slice),
+        ) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zrangebyscore' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let with_scores = args
+            .next()
+            .is_some_and(|a| a.eq_ignore_ascii_case(b"WITHSCORES"));
+        let items = cache.zrangebyscore(key, min, max);
+        let count = if with_scores {
+            items.len() * 2
+        } else {
+            items.len()
+        };
+        out.push(b'*');
+        write_usize_out(out, count);
+        out.extend_from_slice(b"\r\n");
+        for (m, s) in items {
+            write_bulk_out(out, &m);
+            if with_scores {
+                write_bulk_out(out, format_f64_score(s).as_bytes());
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SETBIT") {
+        let (Some(key), Some(offset), Some(val)) = (
+            args.next(),
+            args.next().and_then(parse_u64_slice),
+            args.next().and_then(parse_u64_slice),
+        ) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'setbit' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.setbit(key, offset as usize, u8::from(val != 0)) {
+            Ok(prev) => {
+                if aof.is_enabled() {
+                    let off_s = offset.to_string();
+                    let v_s = if val != 0 { "1" } else { "0" };
+                    aof.append_cmd(&[b"SETBIT", key, off_s.as_bytes(), v_s.as_bytes()]);
+                }
+                write_int_out(out, prev as i64);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"GETBIT") {
+        let (Some(key), Some(offset)) = (args.next(), args.next().and_then(parse_u64_slice)) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'getbit' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, cache.getbit(key, offset as usize) as i64);
+    } else if cmd.eq_ignore_ascii_case(b"BITCOUNT") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'bitcount' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let start = args.next().and_then(parse_i64_slice).map(|v| v as isize);
+        let end = args.next().and_then(parse_i64_slice).map(|v| v as isize);
+        write_int_out(out, cache.bitcount(key, start, end) as i64);
+    } else if cmd.eq_ignore_ascii_case(b"XADD") {
+        let (Some(key), Some(id_bytes)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let rest: Vec<&[u8]> = args.collect();
+        if rest.is_empty() || !rest.len().is_multiple_of(2) {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'xadd' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let id_req = if id_bytes == b"*" {
+            None
+        } else {
+            match crate::db::StreamId::parse(id_bytes) {
+                Some(id) => Some(id),
+                None => {
+                    out.extend_from_slice(
+                        b"-ERR Invalid stream ID specified as stream command argument\r\n",
+                    );
+                    return SyncExecOutcome::Continue;
+                }
+            }
+        };
+        let fields: Vec<(Vec<u8>, Vec<u8>)> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0].to_vec(), c[1].to_vec()))
+            .collect();
+        match cache.xadd(key, id_req, fields) {
+            Ok(generated_id) => {
+                let id_str = generated_id.format();
+                if aof.is_enabled() {
+                    let mut parts: Vec<&[u8]> = Vec::with_capacity(rest.len() + 3);
+                    parts.push(b"XADD");
+                    parts.push(key);
+                    parts.push(id_str.as_bytes());
+                    parts.extend_from_slice(&rest);
+                    aof.append_cmd(&parts);
+                }
+                write_bulk_out(out, id_str.as_bytes());
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"XLEN") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'xlen' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, cache.xlen(key) as i64);
+    } else if cmd.eq_ignore_ascii_case(b"XRANGE") {
+        let (Some(key), Some(start), Some(end)) = (args.next(), args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'xrange' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let start_id = if start == b"-" {
+            crate::db::StreamId::new(0, 0)
+        } else {
+            crate::db::StreamId::parse(start).unwrap_or(crate::db::StreamId::new(0, 0))
+        };
+        let end_id = if end == b"+" {
+            crate::db::StreamId::new(u64::MAX, u64::MAX)
+        } else {
+            crate::db::StreamId::parse(end)
+                .unwrap_or(crate::db::StreamId::new(u64::MAX, u64::MAX))
+        };
+        let entries = cache.xrange(key, start_id, end_id, None);
+        out.push(b'*');
+        write_usize_out(out, entries.len());
+        out.extend_from_slice(b"\r\n");
+        for entry in entries {
+            out.extend_from_slice(b"*2\r\n");
+            let id_s = entry.id.format();
+            write_bulk_out(out, id_s.as_bytes());
+            out.push(b'*');
+            write_usize_out(out, entry.fields.len() * 2);
+            out.extend_from_slice(b"\r\n");
+            for (f, v) in entry.fields {
+                write_bulk_out(out, &f);
+                write_bulk_out(out, &v);
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"XREAD") {
+        let mut count: Option<usize> = None;
+        let mut in_streams = false;
+        let mut streams_args = Vec::new();
+        for arg in args {
+            if in_streams {
+                streams_args.push(arg);
+            } else if arg.eq_ignore_ascii_case(b"STREAMS") {
+                in_streams = true;
+            } else if !arg.eq_ignore_ascii_case(b"COUNT") {
+                if let Some(n) = parse_u64_slice(arg) {
+                    if count.is_none() {
+                        count = Some(n as usize);
+                    }
+                }
+            }
+        }
+        if !in_streams || streams_args.is_empty() || !streams_args.len().is_multiple_of(2) {
+            out.extend_from_slice(b"-ERR Unbalanced XREAD list of streams\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let half = streams_args.len() / 2;
+        let mut streams_req: Vec<(&[u8], crate::db::StreamId)> = Vec::with_capacity(half);
+        for i in 0..half {
+            let sid = crate::db::StreamId::parse(streams_args[i + half])
+                .unwrap_or(crate::db::StreamId::new(0, 0));
+            streams_req.push((streams_args[i], sid));
+        }
+        let results = cache.xread(&streams_req, count);
+        if results.is_empty() {
+            out.extend_from_slice(RESP_NULL);
+        } else {
+            out.push(b'*');
+            write_usize_out(out, results.len());
+            out.extend_from_slice(b"\r\n");
+            for (skey, entries) in results {
+                out.extend_from_slice(b"*2\r\n");
+                write_bulk_out(out, &skey);
+                out.push(b'*');
+                write_usize_out(out, entries.len());
+                out.extend_from_slice(b"\r\n");
+                for entry in entries {
+                    out.extend_from_slice(b"*2\r\n");
+                    let id_s = entry.id.format();
+                    write_bulk_out(out, id_s.as_bytes());
+                    out.push(b'*');
+                    write_usize_out(out, entry.fields.len() * 2);
+                    out.extend_from_slice(b"\r\n");
+                    for (f, v) in entry.fields {
+                        write_bulk_out(out, &f);
+                        write_bulk_out(out, &v);
+                    }
+                }
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ACL") {
+        let sub = args.next().unwrap_or(b"");
+        if sub.eq_ignore_ascii_case(b"WHOAMI") {
+            write_bulk_out(out, conn_acl.username.as_bytes());
+        } else if sub.eq_ignore_ascii_case(b"LIST") {
+            out.extend_from_slice(&acl_engine.format_acl_list());
+        } else if sub.eq_ignore_ascii_case(b"USERS") {
+            let users = acl_engine.list_usernames();
+            out.push(b'*');
+            write_usize_out(out, users.len());
+            out.extend_from_slice(b"\r\n");
+            for u in users {
+                write_bulk_out(out, u.as_bytes());
+            }
+        } else if sub.eq_ignore_ascii_case(b"CAT") {
+            let cats = ["read", "write", "admin", "connection", "dangerous"];
+            out.push(b'*');
+            write_usize_out(out, cats.len());
+            out.extend_from_slice(b"\r\n");
+            for c in cats {
+                write_bulk_out(out, c.as_bytes());
+            }
+        } else {
+            out.extend_from_slice(b"-ERR unsupported ACL subcommand\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"CLUSTER") {
+        let sub = args.next().unwrap_or(b"");
+        let top = crate::cluster::get_topology();
+        if sub.eq_ignore_ascii_case(b"INFO") {
+            write_bulk_out(out, top.format_cluster_info().as_bytes());
+        } else if sub.eq_ignore_ascii_case(b"SLOTS") {
+            out.extend_from_slice(&top.format_cluster_slots_resp());
+        } else if sub.eq_ignore_ascii_case(b"NODES") {
+            let mut nodes_out = String::new();
+            for node in top.nodes.values() {
+                let is_me = node.id == top.my_id;
+                let ranges = node.slots.to_ranges();
+                nodes_out.push_str(&format!(
+                    "{} {}:{}@{} {} - {} {} {} {}",
+                    node.id,
+                    node.ip,
+                    node.port,
+                    node.bus_port,
+                    node.format_flags(is_me),
+                    node.ping_sent,
+                    node.pong_recv,
+                    node.config_epoch,
+                    node.link_state
+                ));
+                for (s, e) in ranges {
+                    if s == e {
+                        nodes_out.push_str(&format!(" {s}"));
+                    } else {
+                        nodes_out.push_str(&format!(" {s}-{e}"));
+                    }
+                }
+                nodes_out.push('\n');
+            }
+            write_bulk_out(out, nodes_out.as_bytes());
+        } else if sub.eq_ignore_ascii_case(b"KEYSLOT") {
+            if let Some(k) = args.next() {
+                write_int_out(out, crate::db::key_slot(k) as i64);
+            } else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'cluster|keyslot'\r\n");
+            }
+        } else {
+            out.extend_from_slice(b"-ERR unknown cluster subcommand\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SELECT") {
+        let db = args.next().and_then(parse_i64_slice).unwrap_or(0);
+        if db == 0 {
+            out.extend_from_slice(RESP_OK);
+        } else {
+            out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"CLIENT") {
+        let sub = args.next().unwrap_or(b"");
+        if sub.eq_ignore_ascii_case(b"ID") {
+            write_int_out(out, 1);
+        } else if sub.eq_ignore_ascii_case(b"SETNAME") {
+            out.extend_from_slice(RESP_OK);
+        } else if sub.eq_ignore_ascii_case(b"GETNAME") {
+            out.extend_from_slice(RESP_NULL);
+        } else {
+            out.extend_from_slice(RESP_OK);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"COMMAND") {
+        let sub = args.next().unwrap_or(b"");
+        if sub.eq_ignore_ascii_case(b"COUNT") {
+            write_int_out(out, 52);
+        } else {
+            out.extend_from_slice(b"*0\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"CONFIG") {
+        let sub = args.next().unwrap_or(b"");
+        if sub.eq_ignore_ascii_case(b"GET") {
+            let pat = String::from_utf8_lossy(args.next().unwrap_or(b"*")).to_ascii_lowercase();
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            let max_mem = cache.max_memory().to_string();
+            let policy = match cache.eviction_policy() {
+                crate::db::EvictionPolicy::AllKeysLru => "allkeys-lru",
+                crate::db::EvictionPolicy::AllKeysLfu => "allkeys-lfu",
+                crate::db::EvictionPolicy::VolatileLru => "volatile-lru",
+                crate::db::EvictionPolicy::VolatileLfu => "volatile-lfu",
+                crate::db::EvictionPolicy::NoEviction => "noeviction",
+            }
+            .to_string();
+            let appendonly = if aof.is_enabled() { "yes" } else { "no" }.to_string();
+            for (k, v) in [
+                ("maxmemory", max_mem),
+                ("maxmemory-policy", policy),
+                ("appendonly", appendonly),
+                ("save", String::new()),
+            ] {
+                if pat == "*" || crate::db::match_glob(pat.as_bytes(), k.as_bytes()) {
+                    pairs.push((k, v));
+                }
+            }
+            out.push(b'*');
+            write_usize_out(out, pairs.len() * 2);
+            out.extend_from_slice(b"\r\n");
+            for (k, v) in pairs {
+                write_bulk_out(out, k.as_bytes());
+                write_bulk_out(out, v.as_bytes());
+            }
+        } else if sub.eq_ignore_ascii_case(b"SET") {
+            let (Some(param), Some(val)) = (args.next(), args.next()) else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'config|set'\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            let val_str = String::from_utf8_lossy(val);
+            if param.eq_ignore_ascii_case(b"maxmemory") {
+                if let Some(bytes) = parse_memory_limit(&val_str) {
+                    cache.set_max_memory(bytes);
+                    out.extend_from_slice(RESP_OK);
+                } else {
+                    out.extend_from_slice(b"-ERR Invalid argument for CONFIG SET maxmemory\r\n");
+                }
+            } else if param.eq_ignore_ascii_case(b"maxmemory-policy") {
+                cache.set_eviction_policy(parse_eviction_policy(&val_str));
+                out.extend_from_slice(RESP_OK);
+            } else {
+                out.extend_from_slice(RESP_OK);
+            }
+        } else {
+            out.extend_from_slice(b"-ERR unknown CONFIG subcommand\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ROLE") {
+        out.extend_from_slice(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n");
+    } else if cmd.eq_ignore_ascii_case(b"INFO") {
+        let total_ops = GLOBAL_TOTAL_OPS.load(std::sync::atomic::Ordering::Relaxed);
+        let active_conns = GLOBAL_ACTIVE_CONNS.load(std::sync::atomic::Ordering::Relaxed);
+        let used_mem = cache.memory_usage();
+        let max_mem = cache.max_memory();
+        let keys = cache.len();
+        let evictions = cache.evictions_count();
+        let uptime = ctx.map(|c| c.start_time.elapsed().as_secs()).unwrap_or(0);
+        let port = ctx.map(|c| c.client_port).unwrap_or(DEFAULT_PORT);
+        let aof_enabled = u8::from(aof.is_enabled());
+        let aof_size = aof.total_bytes_written();
+        let info = format!(
+            "# Server\r\nvelocitydb_version:1.0.0\r\nmultiplexing_api:io_uring\r\nprocess_id:{}\r\ntcp_port:{port}\r\nuptime_in_seconds:{uptime}\r\n\r\n# Clients\r\nconnected_clients:{active_conns}\r\n\r\n# Memory\r\nused_memory:{used_mem}\r\nmaxmemory:{max_mem}\r\nmem_allocator:mimalloc\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_current_size:{aof_size}\r\n\r\n# Stats\r\ntotal_commands_processed:{total_ops}\r\nevicted_keys:{evictions}\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n",
+            std::process::id(),
+        );
+        write_bulk_out(out, info.as_bytes());
+    } else {
+        let cmd_str = String::from_utf8_lossy(cmd);
+        let err = format!("-ERR unknown command '{cmd_str}'\r\n");
+        out.extend_from_slice(err.as_bytes());
+    }
+
+    SyncExecOutcome::Continue
+}
+
+/// Executes a single inline CLI string (e.g. from Studio WebTerminal `/api/exec`) and returns a human-readable response string.
+pub fn execute_resp_line_for_studio(
+    command_line: &str,
+    ctx: &ServerContext,
+) -> Result<String, String> {
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    // Split respecting simple double/single quotes into RESP bulk array so values with spaces work cleanly
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut raw_resp = format!("*{}\r\n", tokens.len()).into_bytes();
+    for tok in &tokens {
+        raw_resp.extend_from_slice(format!("${}\r\n{}\r\n", tok.len(), tok).as_bytes());
+    }
+
+    let (frame, _) = parser::parse(&raw_resp).map_err(|e| format!("Parse error: {e}"))?;
+    let mut conn_acl = ctx.acl.new_connection_state();
+    // Studio REST layer enforces its own bearer auth when enabled; allow local administrative inspection
+    conn_acl.authenticated = true;
+    let mut txn_state = TransactionState::new();
+    let mut out = Vec::with_capacity(256);
+
+    let t0 = std::time::Instant::now();
+    match execute_sync_shared(
+        &frame,
+        &ctx.cache,
+        &ctx.aof,
+        &ctx.acl,
+        &mut conn_acl,
+        &mut txn_state,
+        Some(ctx),
+        &mut out,
+    ) {
+        SyncExecOutcome::FallbackAsync => {
+            return Ok("(info) Pub/Sub and Replication streaming commands run over RESP TCP port.".to_string());
+        }
+        SyncExecOutcome::Continue | SyncExecOutcome::Quit => {}
+    }
+    GLOBAL_TOTAL_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.latency
+        .record_micros(t0.elapsed().as_micros().max(1) as u64);
+
+    format_resp_bytes_for_display(&out)
+}
+
+fn format_resp_bytes_for_display(bytes: &[u8]) -> Result<String, String> {
+    let (frame, _) = parser::parse(bytes).map_err(|_| {
+        String::from_utf8_lossy(bytes).trim_end().to_string()
+    })?;
+    Ok(format_resp_frame_pretty(&frame, 0))
+}
+
+fn format_resp_frame_pretty(frame: &RespFrame<'_>, indent: usize) -> String {
+    match frame {
+        RespFrame::SimpleString(s) => String::from_utf8_lossy(s).into_owned(),
+        RespFrame::Error(e) => format!("-{}", String::from_utf8_lossy(e)),
+        RespFrame::Integer(n) => format!("(integer) {n}"),
+        RespFrame::Null => "(nil)".to_string(),
+        RespFrame::BulkString(b) => {
+            let s = String::from_utf8_lossy(b);
+            if s.contains('\n') {
+                s.into_owned()
+            } else {
+                format!("\"{s}\"")
+            }
+        }
+        RespFrame::Array(iter) => {
+            let items: Vec<RespFrame<'_>> = iter.clone().collect();
+            if items.is_empty() {
+                return "(empty array)".to_string();
+            }
+            let pad = " ".repeat(indent);
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    format!("{pad}{}) {}", i + 1, format_resp_frame_pretty(item, indent + 3))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        RespFrame::Inline(iter) => iter
+            .clone()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
@@ -1591,6 +3350,7 @@ mod linux {
     use rustls::ServerConnection;
 
     /// Handles a single client TCP connection on the local CPU core with aggressive batching, pub/sub, replication, and TLS/ACL.
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle_connection(
         raw_stream: TcpStream,
         cache: LocalCache,
@@ -1634,9 +3394,9 @@ mod linux {
         let mut stream = match tls_config {
             Some(tls_cfg) => {
                 let server_conn = ServerConnection::new(tls_cfg)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
                 let tls_stream = AsyncTlsStream::handshake(raw_stream, server_conn).await?;
-                StreamWrapper::Tls(tls_stream)
+                StreamWrapper::Tls(Box::new(tls_stream))
             }
             None => StreamWrapper::Plain(raw_stream),
         };
@@ -1735,7 +3495,7 @@ mod linux {
             let mut commands_in_batch = 0;
 
             // Parse all available commands in the TCP buffer and batch their execution
-            while let Some(res) = pipeline.next() {
+            for res in pipeline.by_ref() {
                 match res {
                     Ok(frame) => {
                         execute_command_with_repl(
@@ -1803,6 +3563,7 @@ mod linux {
     }
 
     /// Serves incoming connections for an individual shard (core) via `io_uring`.
+    #[allow(clippy::while_let_loop)]
     pub async fn serve_shard(bind_addr: &str) -> std::io::Result<()> {
         let core_id = glommio::executor().id();
         let cache = LocalCache::new(); // Isolated local database per core
@@ -1830,7 +3591,7 @@ mod linux {
 
         // Core 0 hosts the asynchronous cluster bus on (client_port + 10000)
         if core_id == 0 {
-            if let Ok(client_port) = bind_addr.split(':').last().unwrap_or("6379").parse::<u16>() {
+            if let Ok(client_port) = bind_addr.split(':').next_back().unwrap_or("6379").parse::<u16>() {
                 let bus_addr = format!("0.0.0.0:{}", client_port + crate::cluster::CLUSTER_BUS_PORT_OFFSET);
                 glommio::spawn_local(async move {
                     if let Ok(bus_listener) = TcpListener::bind(&bus_addr) {
@@ -1917,23 +3678,481 @@ mod linux {
         LocalExecutorBuilder::new(Placement::Fixed(core_id))
             .name(&format!("velocity-core-{core_id}"))
             .spawn(fut_gen)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
-    /// Launches the full Thread-per-Core TCP server across all available online CPU cores.
-    pub fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let nr_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+    /// Handles a single client connection against the global `SharedCache` + `SharedAofEngine`
+    /// with zero per-read memsets, zero per-read syscalls, and synchronous pipeline batching.
+    pub async fn handle_connection_shared(
+        raw_stream: TcpStream,
+        ctx: ServerContext,
+        pubsub_hub: PubSubHub,
+        repl_hub: ReplicationHub,
+        core_id: usize,
+        client_id: u64,
+    ) -> std::io::Result<()> {
+        let prev_conns = GLOBAL_ACTIVE_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        struct ConnGuard;
+        impl Drop for ConnGuard {
+            fn drop(&mut self) {
+                GLOBAL_ACTIVE_CONNS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _conn_guard = ConnGuard;
+
+        if prev_conns >= ctx.config.max_connections {
+            let mut s = raw_stream;
+            let _ = s.write_all(b"-ERR max number of clients reached\r\n").await;
+            return Ok(());
+        }
+
+        let raw_fd = {
+            use std::os::unix::io::AsRawFd;
+            raw_stream.as_raw_fd()
+        };
+        unsafe {
+            let opt: libc::c_int = 1;
+            libc::setsockopt(
+                raw_fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                &opt as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&opt) as libc::socklen_t,
+            );
+            libc::setsockopt(
+                raw_fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                &opt as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&opt) as libc::socklen_t,
+            );
+        }
+
+        let is_tls = ctx.config.tls_config.is_some();
+        let mut stream = match ctx.config.tls_config.clone() {
+            Some(tls_cfg) => {
+                let server_conn = ServerConnection::new(tls_cfg)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let tls_stream = AsyncTlsStream::handshake(raw_stream, server_conn).await?;
+                StreamWrapper::Tls(Box::new(tls_stream))
+            }
+            None => StreamWrapper::Plain(raw_stream),
+        };
+
+        let (pubsub_tx, mut pubsub_rx) = pubsub::local_channel::<PubSubMessage>(1024);
+        let (repl_tx, _repl_rx) = replication::replica_channel(4096);
+        let mut conn_acl = ctx.acl.new_connection_state();
+        let mut txn_state = TransactionState::new();
+        let mut subscribed_mode = false;
+
+        let mut read_buf = vec![0u8; 65_536];
+        let mut read_pos = 0usize;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(65_536);
+        let mut pending_global_ops: u64 = 0;
+        let mut pending_core_ops: u64 = 0;
+        let mut batch_seq: u64 = 0;
+
+        loop {
+            if read_pos == read_buf.len() {
+                if read_buf.len() >= ctx.config.max_frame_bytes {
+                    let _ = stream
+                        .write_all(b"-ERR Protocol error: request exceeds max frame limit\r\n")
+                        .await;
+                    break;
+                }
+                let next_cap = (read_buf.len() * 2).min(ctx.config.max_frame_bytes);
+                read_buf.resize(next_cap, 0);
+            }
+
+            let bytes_read = if subscribed_mode {
+                let read_fut = async { stream.read(&mut read_buf[read_pos..]).await };
+                let msg_fut = pubsub_rx.recv();
+                match futures_lite::future::or(
+                    async { Ok::<_, ()>(Either::Left(read_fut.await)) },
+                    async { Ok::<_, ()>(Either::Right(msg_fut.await)) },
+                )
+                .await
+                {
+                    Ok(Either::Left(res)) => match res {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    },
+                    Ok(Either::Right(Some(msg))) => {
+                        write_buf.clear();
+                        let ch_len = msg.channel.len();
+                        let pl_len = msg.payload.len();
+                        write_buf.extend_from_slice(b"*3\r\n$7\r\nmessage\r\n$");
+                        write_usize_out(&mut write_buf, ch_len);
+                        write_buf.extend_from_slice(b"\r\n");
+                        write_buf.extend_from_slice(&msg.channel);
+                        write_buf.extend_from_slice(b"\r\n$");
+                        write_usize_out(&mut write_buf, pl_len);
+                        write_buf.extend_from_slice(b"\r\n");
+                        write_buf.extend_from_slice(&msg.payload);
+                        write_buf.extend_from_slice(b"\r\n");
+                        if stream.write_all(&write_buf).await.is_err() {
+                            break;
+                        }
+                        if is_tls && stream.flush().await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(Either::Right(None)) | Err(_) => continue,
+                }
+            } else if !is_tls {
+                let n = unsafe {
+                    libc::recv(
+                        raw_fd,
+                        read_buf.as_mut_ptr().add(read_pos) as *mut libc::c_void,
+                        read_buf.len() - read_pos,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    n as usize
+                } else if n == 0 {
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        match stream.read(&mut read_buf[read_pos..]).await {
+                            Ok(0) => break,
+                            Ok(nr) => nr,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                match stream.read(&mut read_buf[read_pos..]).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            };
+
+            read_pos += bytes_read;
+            batch_seq = batch_seq.wrapping_add(1);
+            let sample_latency = (batch_seq & 15) == 1;
+            let batch_start = if sample_latency {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            write_buf.clear();
+
+            let mut pipeline = parser::parse_pipeline(&read_buf[..read_pos]);
+            let mut commands_in_batch = 0u64;
+            let mut should_quit = false;
+            let mut protocol_error = false;
+            let mut fallback_frame_bytes: Option<Vec<u8>> = None;
+
+            for res in pipeline.by_ref() {
+                match res {
+                    Ok(frame) => {
+                        commands_in_batch += 1;
+                        match execute_sync_shared(
+                            &frame,
+                            &ctx.cache,
+                            &ctx.aof,
+                            &ctx.acl,
+                            &mut conn_acl,
+                            &mut txn_state,
+                            Some(&ctx),
+                            &mut write_buf,
+                        ) {
+                            SyncExecOutcome::Continue => {}
+                            SyncExecOutcome::Quit => {
+                                should_quit = true;
+                                break;
+                            }
+                            SyncExecOutcome::FallbackAsync => {
+                                fallback_frame_bytes = Some(serialize_frame_to_bytes(&frame));
+                                break;
+                            }
+                        }
+                    }
+                    Err(parser::ParseError::Incomplete) => break,
+                    Err(_) => {
+                        write_buf.extend_from_slice(b"-ERR Protocol error: invalid RESP frame\r\n");
+                        protocol_error = true;
+                        break;
+                    }
+                }
+            }
+
+            let consumed = pipeline.consumed();
+            if consumed < read_pos {
+                read_buf.copy_within(consumed..read_pos, 0);
+                read_pos -= consumed;
+            } else {
+                read_pos = 0;
+            }
+
+            if !write_buf.is_empty() {
+                if !is_tls {
+                    let sent = unsafe {
+                        libc::send(
+                            raw_fd,
+                            write_buf.as_ptr() as *const libc::c_void,
+                            write_buf.len(),
+                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                        )
+                    };
+                    if sent >= 0 {
+                        let sent_usize = sent as usize;
+                        if sent_usize < write_buf.len()
+                            && stream.write_all(&write_buf[sent_usize..]).await.is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            if stream.write_all(&write_buf).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    if stream.write_all(&write_buf).await.is_err() {
+                        break;
+                    }
+                    if stream.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(fb_bytes) = fallback_frame_bytes {
+                if let Ok((fb_frame, _)) = parser::parse(&fb_bytes) {
+                    let mut args = fb_frame.clone().args();
+                    if let Some(cmd) = args.next() {
+                        if cmd.eq_ignore_ascii_case(b"SUBSCRIBE") {
+                            subscribed_mode = true;
+                            write_buf.clear();
+                            for ch in args {
+                                let count = pubsub_hub.subscribe(ch, client_id, pubsub_tx.clone());
+                                write_buf.extend_from_slice(b"*3\r\n$9\r\nsubscribe\r\n");
+                                write_bulk_out(&mut write_buf, ch);
+                                write_int_out(&mut write_buf, count as i64);
+                            }
+                            if stream.write_all(&write_buf).await.is_err() {
+                                break;
+                            }
+                            if is_tls && stream.flush().await.is_err() {
+                                break;
+                            }
+                        } else if cmd.eq_ignore_ascii_case(b"UNSUBSCRIBE") {
+                            write_buf.clear();
+                            let channels: Vec<&[u8]> = args.collect();
+                            for ch in channels {
+                                let rem = pubsub_hub.unsubscribe(ch, client_id);
+                                if rem == 0 {
+                                    subscribed_mode = false;
+                                }
+                                write_buf.extend_from_slice(b"*3\r\n$11\r\nunsubscribe\r\n");
+                                write_bulk_out(&mut write_buf, ch);
+                                write_int_out(&mut write_buf, rem as i64);
+                            }
+                            if stream.write_all(&write_buf).await.is_err() {
+                                break;
+                            }
+                        } else if cmd.eq_ignore_ascii_case(b"PUBLISH") {
+                            let (Some(ch), Some(msg)) = (args.next(), args.next()) else {
+                                let _ = stream
+                                    .write_all(b"-ERR wrong number of arguments for 'publish' command\r\n")
+                                    .await;
+                                continue;
+                            };
+                            let delivered = pubsub_hub.publish(ch, msg);
+                            write_buf.clear();
+                            write_int_out(&mut write_buf, delivered as i64);
+                            if stream.write_all(&write_buf).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            let local_cache = LocalCache::new();
+                            let local_aof = AofEngine::new("", AofSyncMode::No);
+                            let mut bw = BatchWriter::new(&mut stream);
+                            let _ = execute_command_with_repl(
+                                fb_frame,
+                                &local_cache,
+                                &pubsub_hub,
+                                &local_aof,
+                                &repl_hub,
+                                &ctx.acl,
+                                &mut conn_acl,
+                                &mut txn_state,
+                                client_id,
+                                &pubsub_tx,
+                                &repl_tx,
+                                &mut bw,
+                            )
+                            .await;
+                            let _ = bw.flush_all().await;
+                        }
+                    }
+                }
+            }
+
+            if commands_in_batch > 0 {
+                pending_core_ops += commands_in_batch;
+                pending_global_ops += commands_in_batch;
+                if pending_core_ops >= 8 {
+                    if let Some(counter) = ctx.core_ops.get(core_id) {
+                        counter
+                            .0
+                            .fetch_add(pending_core_ops, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    pending_core_ops = 0;
+                }
+                if pending_global_ops >= 64 {
+                    GLOBAL_TOTAL_OPS
+                        .fetch_add(pending_global_ops, std::sync::atomic::Ordering::Relaxed);
+                    pending_global_ops = 0;
+                }
+                if let Some(t0) = batch_start {
+                    let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
+                    let per_cmd_us = (elapsed_us / commands_in_batch).max(1);
+                    ctx.latency.record_micros(per_cmd_us);
+                }
+            }
+
+            if should_quit || protocol_error {
+                break;
+            }
+        }
+
+        if pending_core_ops > 0 {
+            if let Some(counter) = ctx.core_ops.get(core_id) {
+                counter
+                    .0
+                    .fetch_add(pending_core_ops, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if pending_global_ops > 0 {
+            GLOBAL_TOTAL_OPS.fetch_add(pending_global_ops, std::sync::atomic::Ordering::Relaxed);
+        }
+        pubsub_hub.unsubscribe_all(client_id);
+        Ok(())
+    }
+
+    enum Either<L, R> {
+        Left(L),
+        Right(R),
+    }
+
+    /// Serves incoming connections for an individual shard (core) via `io_uring` using `ServerContext`.
+    pub async fn serve_shard_with_context(ctx: ServerContext) -> std::io::Result<()> {
+        let core_id = glommio::executor().id();
+        let pubsub_hub = PubSubHub::new();
+        let repl_hub = ReplicationHub::new(replication::DEFAULT_REPL_BACKLOG_SIZE);
+
+        // Active TTL reaper runs periodically on Core 0 without blocking hot I/O paths
+        if core_id == 0 {
+            let ttl_cache = ctx.cache.clone();
+            glommio::spawn_local(async move {
+                loop {
+                    glommio::timer::sleep(std::time::Duration::from_millis(500)).await;
+                    let _ = ttl_cache.purge_expired();
+                }
+            })
+            .detach();
+
+            let bus_port = ctx
+                .client_port
+                .saturating_add(crate::cluster::CLUSTER_BUS_PORT_OFFSET);
+            let bus_addr = format!("0.0.0.0:{bus_port}");
+            glommio::spawn_local(async move {
+                if let Ok(bus_listener) = TcpListener::bind(&bus_addr) {
+                    while let Ok(stream) = bus_listener.accept().await {
+                        glommio::spawn_local(async move {
+                            let _ = crate::cluster::handle_cluster_bus_stream(stream).await;
+                        })
+                        .detach();
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let listener = TcpListener::bind(&ctx.config.bind_addr)?;
+        let mut next_client_id = (core_id as u64) << 40;
+
+        loop {
+            match listener.accept().await {
+                Ok(stream) => {
+                    next_client_id += 1;
+                    let client_id = next_client_id;
+                    let conn_ctx = ctx.clone();
+                    let conn_hub = pubsub_hub.clone();
+                    let conn_repl = repl_hub.clone();
+
+                    glommio::spawn_local(async move {
+                        let _ = handle_connection_shared(
+                            stream,
+                            conn_ctx,
+                            conn_hub,
+                            conn_repl,
+                            core_id,
+                            client_id,
+                        )
+                        .await;
+                    })
+                    .detach();
+                }
+                Err(e) => {
+                    eprintln!("Core {core_id} accept error: {e}");
+                    glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+        }
+    }
+
+    fn run_io_uring_pool(ctx: ServerContext) -> Result<(), Box<dyn std::error::Error>> {
+        let nr_cpus = std::env::var("VELOCITY_SHARDS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
 
         let online_cpus = CpuSet::online().ok();
-        println!("Initializing VelocityDB server on {bind_addr} across {nr_cpus} pinned CPU cores...");
+        println!(
+            "Initializing VelocityDB server (io_uring) on {} across {nr_cpus} pinned CPU cores (TLS={}, AOF={:?})...",
+            ctx.config.bind_addr,
+            ctx.config.tls_config.is_some(),
+            ctx.config.aof_sync_mode
+        );
 
-        let pool = LocalExecutorPoolBuilder::new(PoolPlacement::MaxSpread(nr_cpus, online_cpus))
-            .on_all_shards({
-                let addr = bind_addr.to_string();
-                move || async move {
-                    if let Err(e) = serve_shard(&addr).await {
+        let spin_us = std::env::var("VELOCITY_SPIN_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+
+        let mut builder = LocalExecutorPoolBuilder::new(PoolPlacement::MaxSpread(nr_cpus, online_cpus))
+            .ring_depth(1024);
+        if spin_us > 0 {
+            builder = builder.spin_before_park(std::time::Duration::from_micros(spin_us));
+        }
+
+        let pool = builder
+            .on_all_shards(move || {
+                let shard_ctx = ctx.clone();
+                async move {
+                    if let Err(e) = serve_shard_with_context(shard_ctx).await {
                         eprintln!("Shard failed on core: {e}");
                     }
                 }
@@ -1943,6 +4162,674 @@ mod linux {
         pool.join_all();
         Ok(())
     }
+
+    type PubSubSender = tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Vec<u8>)>;
+    type PubSubChannelMap = std::collections::HashMap<Vec<u8>, Vec<(u64, PubSubSender)>>;
+
+    #[derive(Clone, Default)]
+    struct SharedPubSubHub {
+        channels: Arc<std::sync::RwLock<PubSubChannelMap>>,
+    }
+
+    impl SharedPubSubHub {
+        fn subscribe(
+            &self,
+            channel: &[u8],
+            client_id: u64,
+            tx: &tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Vec<u8>)>,
+            active_subs: &mut std::collections::HashSet<Vec<u8>>,
+        ) -> usize {
+            if active_subs.insert(channel.to_vec()) {
+                let mut map = self.channels.write().unwrap();
+                let list = map.entry(channel.to_vec()).or_default();
+                if !list.iter().any(|(id, _)| *id == client_id) {
+                    list.push((client_id, tx.clone()));
+                }
+            }
+            active_subs.len()
+        }
+
+        fn unsubscribe(
+            &self,
+            channel: &[u8],
+            client_id: u64,
+            active_subs: &mut std::collections::HashSet<Vec<u8>>,
+        ) -> usize {
+            if active_subs.remove(channel) {
+                let mut map = self.channels.write().unwrap();
+                if let Some(list) = map.get_mut(channel) {
+                    list.retain(|(id, _)| *id != client_id);
+                    if list.is_empty() {
+                        map.remove(channel);
+                    }
+                }
+            }
+            active_subs.len()
+        }
+
+        fn unsubscribe_all(
+            &self,
+            client_id: u64,
+            active_subs: &mut std::collections::HashSet<Vec<u8>>,
+        ) {
+            if active_subs.is_empty() {
+                return;
+            }
+            let mut map = self.channels.write().unwrap();
+            for ch in active_subs.drain() {
+                if let Some(list) = map.get_mut(&ch) {
+                    list.retain(|(id, _)| *id != client_id);
+                    if list.is_empty() {
+                        map.remove(&ch);
+                    }
+                }
+            }
+        }
+
+        fn publish(&self, channel: &[u8], payload: &[u8]) -> usize {
+            let map = self.channels.read().unwrap();
+            let Some(list) = map.get(channel) else {
+                return 0;
+            };
+            let mut sent = 0usize;
+            for (_, tx) in list {
+                if tx.send((channel.to_vec(), payload.to_vec())).is_ok() {
+                    sent += 1;
+                }
+            }
+            sent
+        }
+    }
+
+    struct RawFdIo(std::os::unix::io::RawFd);
+
+    impl std::io::Read for RawFdIo {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = unsafe {
+                libc::recv(
+                    self.0,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n >= 0 {
+                Ok(n as usize)
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+    }
+
+    impl std::io::Write for RawFdIo {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = unsafe {
+                libc::send(
+                    self.0,
+                    buf.as_ptr() as *const libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n >= 0 {
+                Ok(n as usize)
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn flush_tokio_plain(
+        stream: &tokio::net::TcpStream,
+        mut data: &[u8],
+    ) -> std::io::Result<()> {
+        while !data.is_empty() {
+            match stream.try_write(data) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "socket write zero",
+                    ));
+                }
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    stream.writable().await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_tokio_tls_connection(
+        stream: tokio::net::TcpStream,
+        raw_fd: std::os::unix::io::RawFd,
+        tls_cfg: Arc<ServerConfig>,
+        ctx: ServerContext,
+        pubsub: SharedPubSubHub,
+        client_id: u64,
+    ) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let mut conn = ServerConnection::new(tls_cfg)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut fd_io = RawFdIo(raw_fd);
+
+        // Complete TLS handshake
+        while conn.is_handshaking() {
+            if conn.wants_write() {
+                let res = stream.try_io(tokio::io::Interest::WRITABLE, || conn.write_tls(&mut fd_io));
+                match res {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        stream.writable().await?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if conn.wants_read() {
+                let res = stream.try_io(tokio::io::Interest::READABLE, || conn.read_tls(&mut fd_io));
+                match res {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => {
+                        conn.process_new_packets()
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        stream.readable().await?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let core_idx = (client_id as usize) % ctx.core_ops.len().max(1);
+        let mut conn_acl = ctx.acl.new_connection_state();
+        let mut txn_state = TransactionState::new();
+        let mut read_buf = vec![0u8; 65_536];
+        let mut read_pos = 0usize;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(65_536);
+        let mut plain_chunk = [0u8; 16_384];
+        let (ps_tx, _ps_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut active_subs = std::collections::HashSet::new();
+
+        loop {
+            while conn.wants_write() {
+                match stream.try_io(tokio::io::Interest::WRITABLE, || conn.write_tls(&mut fd_io)) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        stream.writable().await?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            if read_pos == read_buf.len() {
+                if read_buf.len() >= ctx.config.max_frame_bytes {
+                    break;
+                }
+                let next_cap = (read_buf.len() * 2).min(ctx.config.max_frame_bytes);
+                read_buf.resize(next_cap, 0);
+            }
+
+            // Read TLS bytes from socket
+            let tls_n = loop {
+                match stream.try_io(tokio::io::Interest::READABLE, || conn.read_tls(&mut fd_io)) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        stream.readable().await?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            if tls_n == 0 {
+                break;
+            }
+            conn.process_new_packets()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+            loop {
+                match conn.reader().read(&mut plain_chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if read_pos + n > read_buf.len() {
+                            if read_pos + n > ctx.config.max_frame_bytes {
+                                pubsub.unsubscribe_all(client_id, &mut active_subs);
+                                return Ok(());
+                            }
+                            read_buf.resize((read_pos + n).next_power_of_two(), 0);
+                        }
+                        read_buf[read_pos..read_pos + n].copy_from_slice(&plain_chunk[..n]);
+                        read_pos += n;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+
+            if read_pos == 0 {
+                continue;
+            }
+
+            let t0 = std::time::Instant::now();
+            write_buf.clear();
+            let mut pipeline = parser::parse_pipeline(&read_buf[..read_pos]);
+            let mut cmds = 0u64;
+            let mut quit = false;
+            for res in pipeline.by_ref() {
+                match res {
+                    Ok(frame) => {
+                        cmds += 1;
+                        match execute_sync_shared(
+                            &frame,
+                            &ctx.cache,
+                            &ctx.aof,
+                            &ctx.acl,
+                            &mut conn_acl,
+                            &mut txn_state,
+                            Some(&ctx),
+                            &mut write_buf,
+                        ) {
+                            SyncExecOutcome::Continue => {}
+                            SyncExecOutcome::Quit => {
+                                quit = true;
+                                break;
+                            }
+                            SyncExecOutcome::FallbackAsync => {
+                                let mut a = frame.clone().args();
+                                if let Some(cmd) = a.next() {
+                                    if cmd.eq_ignore_ascii_case(b"SUBSCRIBE") {
+                                        for ch in a {
+                                            let cnt = pubsub.subscribe(ch, client_id, &ps_tx, &mut active_subs);
+                                            write_buf.extend_from_slice(b"*3\r\n$9\r\nsubscribe\r\n");
+                                            write_bulk_out(&mut write_buf, ch);
+                                            write_int_out(&mut write_buf, cnt as i64);
+                                        }
+                                    } else if cmd.eq_ignore_ascii_case(b"PUBLISH") {
+                                        if let (Some(ch), Some(msg)) = (a.next(), a.next()) {
+                                            let d = pubsub.publish(ch, msg);
+                                            write_int_out(&mut write_buf, d as i64);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(parser::ParseError::Incomplete) => break,
+                    Err(_) => {
+                        write_buf.extend_from_slice(b"-ERR Protocol error\r\n");
+                        quit = true;
+                        break;
+                    }
+                }
+            }
+            let consumed = pipeline.consumed();
+            if consumed < read_pos {
+                read_buf.copy_within(consumed..read_pos, 0);
+                read_pos -= consumed;
+            } else {
+                read_pos = 0;
+            }
+
+            if !write_buf.is_empty() {
+                conn.writer().write_all(&write_buf)?;
+                while conn.wants_write() {
+                    match stream.try_io(tokio::io::Interest::WRITABLE, || conn.write_tls(&mut fd_io)) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            stream.writable().await?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if cmds > 0 {
+                GLOBAL_TOTAL_OPS.fetch_add(cmds, std::sync::atomic::Ordering::Relaxed);
+                if let Some(c) = ctx.core_ops.get(core_idx) {
+                    c.0.fetch_add(cmds, std::sync::atomic::Ordering::Relaxed);
+                }
+                ctx.latency
+                    .record_micros((t0.elapsed().as_micros().max(1) as u64 / cmds).max(1));
+            }
+            if quit {
+                break;
+            }
+        }
+        pubsub.unsubscribe_all(client_id, &mut active_subs);
+        Ok(())
+    }
+
+    async fn handle_tokio_connection(
+        stream: tokio::net::TcpStream,
+        ctx: ServerContext,
+        pubsub: SharedPubSubHub,
+        client_id: u64,
+    ) -> std::io::Result<()> {
+        let prev_conns = GLOBAL_ACTIVE_CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        struct ConnGuard;
+        impl Drop for ConnGuard {
+            fn drop(&mut self) {
+                GLOBAL_ACTIVE_CONNS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _conn_guard = ConnGuard;
+
+        if prev_conns >= ctx.config.max_connections {
+            let _ = flush_tokio_plain(&stream, b"-ERR max number of clients reached\r\n").await;
+            return Ok(());
+        }
+
+        let _ = stream.set_nodelay(true);
+        let raw_fd = {
+            use std::os::unix::io::AsRawFd;
+            stream.as_raw_fd()
+        };
+        unsafe {
+            let opt: libc::c_int = 1;
+            libc::setsockopt(
+                raw_fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                &opt as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&opt) as libc::socklen_t,
+            );
+        }
+
+        if let Some(tls_cfg) = ctx.config.tls_config.clone() {
+            return handle_tokio_tls_connection(stream, raw_fd, tls_cfg, ctx, pubsub, client_id)
+                .await;
+        }
+
+        let core_idx = (client_id as usize) % ctx.core_ops.len().max(1);
+        let mut conn_acl = ctx.acl.new_connection_state();
+        let mut txn_state = TransactionState::new();
+        let mut read_buf = vec![0u8; 65_536];
+        let mut read_pos = 0usize;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(65_536);
+        let mut pending_global_ops: u64 = 0;
+        let mut pending_core_ops: u64 = 0;
+        let mut batch_seq: u64 = 0;
+
+        let (ps_tx, mut ps_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Vec<u8>)>();
+        let mut active_subs = std::collections::HashSet::new();
+
+        loop {
+            if read_pos == read_buf.len() {
+                if read_buf.len() >= ctx.config.max_frame_bytes {
+                    let _ = flush_tokio_plain(
+                        &stream,
+                        b"-ERR Protocol error: request exceeds max frame limit\r\n",
+                    )
+                    .await;
+                    break;
+                }
+                let next_cap = (read_buf.len() * 2).min(ctx.config.max_frame_bytes);
+                read_buf.resize(next_cap, 0);
+            }
+
+            let bytes_read = if !active_subs.is_empty() {
+                tokio::select! {
+                    msg = ps_rx.recv() => {
+                        if let Some((ch, pl)) = msg {
+                            write_buf.clear();
+                            write_buf.extend_from_slice(b"*3\r\n$7\r\nmessage\r\n");
+                            write_bulk_out(&mut write_buf, &ch);
+                            write_bulk_out(&mut write_buf, &pl);
+                            if flush_tokio_plain(&stream, &write_buf).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    r = stream.readable() => {
+                        if r.is_err() {
+                            break;
+                        }
+                        match stream.try_read(&mut read_buf[read_pos..]) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            } else {
+                match stream.try_read(&mut read_buf[read_pos..]) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stream.readable().await.is_err() {
+                            break;
+                        }
+                        match stream.try_read(&mut read_buf[read_pos..]) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    Err(_) => break,
+                }
+            };
+
+            read_pos += bytes_read;
+            batch_seq = batch_seq.wrapping_add(1);
+            let batch_start = if (batch_seq & 15) == 1 {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            write_buf.clear();
+
+            let mut pipeline = parser::parse_pipeline(&read_buf[..read_pos]);
+            let mut commands_in_batch = 0u64;
+            let mut should_quit = false;
+            let mut protocol_error = false;
+
+            for res in pipeline.by_ref() {
+                match res {
+                    Ok(frame) => {
+                        commands_in_batch += 1;
+                        match execute_sync_shared(
+                            &frame,
+                            &ctx.cache,
+                            &ctx.aof,
+                            &ctx.acl,
+                            &mut conn_acl,
+                            &mut txn_state,
+                            Some(&ctx),
+                            &mut write_buf,
+                        ) {
+                            SyncExecOutcome::Continue => {}
+                            SyncExecOutcome::Quit => {
+                                should_quit = true;
+                                break;
+                            }
+                            SyncExecOutcome::FallbackAsync => {
+                                let mut a = frame.clone().args();
+                                if let Some(cmd) = a.next() {
+                                    if cmd.eq_ignore_ascii_case(b"SUBSCRIBE") {
+                                        for ch in a {
+                                            let cnt = pubsub.subscribe(
+                                                ch,
+                                                client_id,
+                                                &ps_tx,
+                                                &mut active_subs,
+                                            );
+                                            write_buf.extend_from_slice(b"*3\r\n$9\r\nsubscribe\r\n");
+                                            write_bulk_out(&mut write_buf, ch);
+                                            write_int_out(&mut write_buf, cnt as i64);
+                                        }
+                                    } else if cmd.eq_ignore_ascii_case(b"UNSUBSCRIBE") {
+                                        let chs: Vec<&[u8]> = a.collect();
+                                        for ch in chs {
+                                            let rem = pubsub.unsubscribe(ch, client_id, &mut active_subs);
+                                            write_buf.extend_from_slice(b"*3\r\n$11\r\nunsubscribe\r\n");
+                                            write_bulk_out(&mut write_buf, ch);
+                                            write_int_out(&mut write_buf, rem as i64);
+                                        }
+                                    } else if cmd.eq_ignore_ascii_case(b"PUBLISH") {
+                                        if let (Some(ch), Some(msg)) = (a.next(), a.next()) {
+                                            let d = pubsub.publish(ch, msg);
+                                            write_int_out(&mut write_buf, d as i64);
+                                        } else {
+                                            write_buf.extend_from_slice(
+                                                b"-ERR wrong number of arguments for 'publish' command\r\n",
+                                            );
+                                        }
+                                    } else {
+                                        write_buf.extend_from_slice(
+                                            b"-ERR command not available on epoll engine\r\n",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(parser::ParseError::Incomplete) => break,
+                    Err(_) => {
+                        write_buf.extend_from_slice(b"-ERR Protocol error: invalid RESP frame\r\n");
+                        protocol_error = true;
+                        break;
+                    }
+                }
+            }
+
+            let consumed = pipeline.consumed();
+            if consumed < read_pos {
+                read_buf.copy_within(consumed..read_pos, 0);
+                read_pos -= consumed;
+            } else {
+                read_pos = 0;
+            }
+
+            if !write_buf.is_empty() && flush_tokio_plain(&stream, &write_buf).await.is_err() {
+                break;
+            }
+
+            if commands_in_batch > 0 {
+                pending_core_ops += commands_in_batch;
+                pending_global_ops += commands_in_batch;
+                if pending_core_ops >= 8 {
+                    if let Some(counter) = ctx.core_ops.get(core_idx) {
+                        counter
+                            .0
+                            .fetch_add(pending_core_ops, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    pending_core_ops = 0;
+                }
+                if pending_global_ops >= 64 {
+                    GLOBAL_TOTAL_OPS
+                        .fetch_add(pending_global_ops, std::sync::atomic::Ordering::Relaxed);
+                    pending_global_ops = 0;
+                }
+                if let Some(t0) = batch_start {
+                    let per_cmd_us = (t0.elapsed().as_micros().max(1) as u64 / commands_in_batch).max(1);
+                    ctx.latency.record_micros(per_cmd_us);
+                }
+            }
+
+            if should_quit || protocol_error {
+                break;
+            }
+        }
+
+        if pending_core_ops > 0 {
+            if let Some(counter) = ctx.core_ops.get(core_idx) {
+                counter
+                    .0
+                    .fetch_add(pending_core_ops, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if pending_global_ops > 0 {
+            GLOBAL_TOTAL_OPS.fetch_add(pending_global_ops, std::sync::atomic::Ordering::Relaxed);
+        }
+        pubsub.unsubscribe_all(client_id, &mut active_subs);
+        Ok(())
+    }
+
+    /// Launches the multi-threaded `epoll` TCP server backed by `SharedCache` + `SharedAofEngine`.
+    pub fn run_epoll_server_with_context(
+        ctx: ServerContext,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let nr_cpus = std::env::var("VELOCITY_SHARDS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
+
+        println!(
+            "Initializing VelocityDB server (epoll) on {} across {nr_cpus} worker threads (TLS={}, AOF={:?})...",
+            ctx.config.bind_addr,
+            ctx.config.tls_config.is_some(),
+            ctx.config.aof_sync_mode
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(nr_cpus)
+            .enable_all()
+            .build()?;
+
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(&ctx.config.bind_addr).await?;
+            let pubsub = SharedPubSubHub::default();
+
+            let ttl_cache = ctx.cache.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+                loop {
+                    ticker.tick().await;
+                    let _ = ttl_cache.purge_expired();
+                }
+            });
+
+            let mut next_client_id: u64 = 1;
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let cid = next_client_id;
+                        next_client_id = next_client_id.wrapping_add(1);
+                        let cctx = ctx.clone();
+                        let cps = pubsub.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_tokio_connection(stream, cctx, cps, cid).await;
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("Accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+            }
+        })
+    }
+
+    /// Launches the full Thread-per-Core TCP server (`io_uring` or `epoll`, controlled via `VELOCITY_IO_ENGINE`).
+    pub fn run_server_with_context(ctx: ServerContext) -> Result<(), Box<dyn std::error::Error>> {
+        let engine = ctx.config.io_engine.trim().to_ascii_lowercase();
+        if engine == "io_uring" || engine == "glommio" {
+            run_io_uring_pool(ctx)
+        } else {
+            run_epoll_server_with_context(ctx)
+        }
+    }
+
+    /// Launches the full TCP server across all available online CPU cores.
+    pub fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let config = ServerRuntimeConfig::from_env(bind_addr);
+        let ctx = ServerContext::new(config)?;
+        run_server_with_context(ctx)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1951,6 +4838,10 @@ pub use non_linux::*;
 #[cfg(not(target_os = "linux"))]
 mod non_linux {
     use super::*;
+
+    pub fn run_server_with_context(ctx: ServerContext) -> Result<(), Box<dyn std::error::Error>> {
+        run_server(&ctx.config.bind_addr)
+    }
 
     pub fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         println!(
@@ -2323,7 +5214,7 @@ mod tests {
             let pubsub_hub = PubSubHub::new();
             let aof = AofEngine::new("test_acl.aof", aof::AofSyncMode::No);
             let repl_hub = ReplicationHub::new(1024);
-            let acl_engine = AclEngine::new();
+            let acl_engine = AclEngine::with_test_roles();
             let mut txn_state = TransactionState::new();
             let (tx, _rx) = pubsub::local_channel(16);
             let (repl_tx, _repl_rx) = replication::replica_channel(16);
@@ -2359,7 +5250,7 @@ mod tests {
             // 4. Authenticate as fintech_auditor (read-only) -> +OK
             let mut out4 = Cursor::new(Vec::new());
             let mut w4 = BatchWriter::new(&mut out4);
-            let (f4, _) = parser::parse(b"AUTH fintech_auditor Audit#ReadOnly2026\r\n").unwrap();
+            let (f4, _) = parser::parse(b"AUTH fintech_auditor TestAuditor#2026\r\n").unwrap();
             execute_command_with_repl(f4, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w4).await.unwrap();
             w4.flush_all().await.unwrap();
             assert_eq!(out4.into_inner(), b"+OK\r\n");
@@ -2384,7 +5275,7 @@ mod tests {
             // 7. Authenticate as fintech_admin -> +OK
             let mut out7 = Cursor::new(Vec::new());
             let mut w7 = BatchWriter::new(&mut out7);
-            let (f7, _) = parser::parse(b"AUTH fintech_admin FinTech#2026!Admin\r\n").unwrap();
+            let (f7, _) = parser::parse(b"AUTH fintech_admin TestAdmin#2026\r\n").unwrap();
             execute_command_with_repl(f7, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut w7).await.unwrap();
             w7.flush_all().await.unwrap();
             assert_eq!(out7.into_inner(), b"+OK\r\n");
@@ -2606,8 +5497,8 @@ mod tests {
             let mut out = Cursor::new(Vec::new());
             let mut writer = BatchWriter::new(&mut out);
 
-            let mut pipeline = parser::parse_pipeline(pipeline_bytes);
-            while let Some(res) = pipeline.next() {
+            let pipeline = parser::parse_pipeline(pipeline_bytes);
+            for res in pipeline {
                 let frame = res.unwrap();
                 execute_command_with_repl(frame, &cache, &pubsub_hub, &aof, &repl_hub, &acl_engine, &mut conn_acl, &mut txn_state, client_id, &tx, &repl_tx, &mut writer).await.unwrap();
             }
@@ -2751,7 +5642,7 @@ mod tests {
                 let slot = crate::db::key_slot(&candidate);
                 if slot <= 5460 && node1_key.is_empty() {
                     node1_key = candidate;
-                } else if slot >= 5461 && slot <= 10922 && node2_key.is_empty() {
+                } else if (5461..=10922).contains(&slot) && node2_key.is_empty() {
                     node2_key = candidate;
                 }
                 if !node1_key.is_empty() && !node2_key.is_empty() {

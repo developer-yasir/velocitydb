@@ -1,58 +1,81 @@
 #!/usr/bin/env bash
-# Reproducible head-to-head benchmark: Redis vs VelocityDB using redis-benchmark
 set -euo pipefail
 
-REDIS_PORT="${REDIS_PORT:-16399}"
-VDB_PORT="${VDB_PORT:-16398}"
-STUDIO_PORT="${STUDIO_PORT:-18080}"
-VDB_BIN="${VDB_BIN:-./target/release/velocitydb}"
-
-if ! command -v redis-benchmark >/dev/null 2>&1; then
-  echo "Error: redis-benchmark not found. Install redis-tools first."
-  exit 1
-fi
-
-if [ ! -x "$VDB_BIN" ]; then
-  echo "Building VelocityDB release binary..."
-  cargo build --release --bin velocitydb
-fi
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="${ROOT_DIR}/target/release/velocitydb"
+TMP_DIR="$(mktemp -d)"
 
 cleanup() {
-  [ -n "${REDIS_PID:-}" ] && kill "$REDIS_PID" 2>/dev/null || true
-  [ -n "${VDB_PID:-}" ] && kill "$VDB_PID" 2>/dev/null || true
+  for pid in "${REDIS_PID:-}" "${VDB_RAM_PID:-}" "${VDB_AOF_PID:-}"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
-echo "=== System Info ==="
-uname -srm
-nproc
-echo ""
-
-if command -v redis-server >/dev/null 2>&1; then
-  echo "=== Benchmarking Redis ($(redis-server --version | awk '{print $3}')) on 127.0.0.1:${REDIS_PORT} ==="
-  redis-server --port "$REDIS_PORT" --save "" --appendonly no --daemonize no >/tmp/redis_bench.log 2>&1 &
-  REDIS_PID=$!
-  sleep 1
-  echo "-- Non-pipelined (P=1, c=50, n=100,000) --"
-  redis-benchmark -h 127.0.0.1 -p "$REDIS_PORT" -c 50 -n 100000 -P 1 -t set,get --csv
-  echo "-- Pipelined (P=16, c=50, n=500,000) --"
-  redis-benchmark -h 127.0.0.1 -p "$REDIS_PORT" -c 50 -n 500000 -P 16 -t set,get --csv
-  echo "-- Deep Pipelined (P=50, c=150, n=1,000,000) --"
-  redis-benchmark -h 127.0.0.1 -p "$REDIS_PORT" -c 150 -n 1000000 -P 50 -t set,get --csv
-  kill "$REDIS_PID" 2>/dev/null || true
-  wait "$REDIS_PID" 2>/dev/null || true
-  unset REDIS_PID
-  echo ""
+if [[ ! -x "$BIN" ]]; then
+  echo "Building release binary..."
+  (cd "$ROOT_DIR" && cargo build --release --bin velocitydb)
 fi
 
-echo "=== Benchmarking VelocityDB on 127.0.0.1:${VDB_PORT} ==="
-STUDIO_BIND_ADDR="127.0.0.1:${STUDIO_PORT}" "$VDB_BIN" "127.0.0.1:${VDB_PORT}" >/tmp/vdb_bench.log 2>&1 &
-VDB_PID=$!
-sleep 2
+for tool in redis-server redis-benchmark; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Error: $tool is required to run head-to-head benchmarks." >&2
+    exit 1
+  fi
+done
 
-echo "-- Non-pipelined (P=1, c=50, n=100,000) --"
-redis-benchmark -h 127.0.0.1 -p "$VDB_PORT" -c 50 -n 100000 -P 1 -t set,get --csv
-echo "-- Pipelined (P=16, c=50, n=500,000) --"
-redis-benchmark -h 127.0.0.1 -p "$VDB_PORT" -c 50 -n 500000 -P 16 -t set,get --csv
-echo "-- Deep Pipelined (P=50, c=150, n=1,000,000) --"
-redis-benchmark -h 127.0.0.1 -p "$VDB_PORT" -c 150 -n 1000000 -P 50 -t set,get --csv
+wait_ready() {
+  local port="$1"
+  for _ in $(seq 1 60); do
+    if redis-cli -p "$port" PING >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "Port $port failed to become ready" >&2
+  exit 1
+}
+
+run_suite() {
+  local name="$1"
+  local port="$2"
+  echo ""
+  echo "============================================================"
+  echo " $name (port $port)"
+  echo "============================================================"
+  echo "--- P=1 (c=50, n=100k, -r 100000) ---"
+  redis-benchmark -h 127.0.0.1 -p "$port" -t set,get -c 50 -n 100000 -r 100000 -q
+  echo "--- P=1 Multi-thread (--threads 4, c=50, n=100k, -r 100000) ---"
+  redis-benchmark -h 127.0.0.1 -p "$port" -t set,get --threads 4 -c 50 -n 100000 -r 100000 -q
+  echo "--- P=16 (c=50, n=500k, -r 100000) ---"
+  redis-benchmark -h 127.0.0.1 -p "$port" -t set,get -c 50 -n 500000 -P 16 -r 100000 -q
+  echo "--- P=50 (c=150, n=1M, -r 100000) ---"
+  redis-benchmark -h 127.0.0.1 -p "$port" -t set,get -c 150 -n 1000000 -P 50 -r 100000 -q
+}
+
+mkdir -p "$TMP_DIR/redis" "$TMP_DIR/vdb_ram" "$TMP_DIR/vdb_aof"
+
+redis-server --port 16390 --dir "$TMP_DIR/redis" --save "" --appendonly no --protected-mode no >/dev/null 2>&1 &
+REDIS_PID=$!
+wait_ready 16390
+run_suite "Redis $(redis-server --version | awk '{print $3}' | tr -d 'v=') (RAM: --save '' --appendonly no)" 16390
+kill "$REDIS_PID" && wait "$REDIS_PID" 2>/dev/null || true
+REDIS_PID=""
+
+"$BIN" --port 16391 --studio-port 18091 --data-dir "$TMP_DIR/vdb_ram" --appendonly no >/dev/null 2>&1 &
+VDB_RAM_PID=$!
+wait_ready 16391
+run_suite "VelocityDB (RAM: --appendonly no)" 16391
+kill "$VDB_RAM_PID" && wait "$VDB_RAM_PID" 2>/dev/null || true
+VDB_RAM_PID=""
+
+"$BIN" --port 16392 --studio-port 18092 --data-dir "$TMP_DIR/vdb_aof" --appendonly yes --appendfsync everysec >/dev/null 2>&1 &
+VDB_AOF_PID=$!
+wait_ready 16392
+run_suite "VelocityDB (Durable AOF: everysec)" 16392
+kill "$VDB_AOF_PID" && wait "$VDB_AOF_PID" 2>/dev/null || true
+VDB_AOF_PID=""

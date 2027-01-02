@@ -1,129 +1,58 @@
-# ==============================================================================
-# VelocityDB Enterprise Orchestration Suite
-# - Default Stack: docker compose up -d (Engine on :6379 + Studio GUI on :3000)
-# - 3-Node Cluster: docker compose --profile cluster up -d
-# ==============================================================================
-
 services:
-  # ============================================================================
-  # 1. High-Performance Core Engine (Rust + io_uring)
-  # ============================================================================
-  velocitydb-engine:
+  velocitydb:
     image: ghcr.io/developer-yasir/velocitydb:latest
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: velocitydb-engine
-    restart: always
-    privileged: true
-    security_opt:
-      - seccomp:unconfined
-    cap_add:
-      - SYS_ADMIN
-      - IPC_LOCK
+    container_name: velocitydb-core
+    restart: unless-stopped
     ports:
-      - "6379:6379"   # Client RESP Protocol
-      - "16379:16379" # Cluster Gossip Bus
-      - "8080:8080"   # Studio HTTP & WebSocket Management API
+      - "6379:6379"
+      - "8080:8080"
+      - "16379:16379"
+    environment:
+      VELOCITY_BIND_ADDR: "0.0.0.0:6379"
+      STUDIO_BIND_ADDR: "0.0.0.0:8080"
+      VELOCITY_DATA_DIR: "/opt/velocitydb/data"
+      VELOCITY_APPENDONLY: "yes"
+      VELOCITY_AOF_FSYNC: "everysec"
+      VELOCITY_IO_ENGINE: "epoll"
+      VELOCITY_MAX_MEMORY: "0"
+      VELOCITY_EVICTION_POLICY: "allkeys-lru"
+      # Set in production to enforce AUTH and protect Studio API:
+      # VELOCITY_REQUIRE_PASS: "change-me"
+      # STUDIO_AUTH_TOKEN: "change-me"
+    volumes:
+      - velocitydb_data:/opt/velocitydb/data
     ulimits:
       memlock:
         soft: -1
         hard: -1
       nofile:
-        soft: 1048576
-        hard: 1048576
-    volumes:
-      - velocity_engine_data:/opt/velocitydb/data
-    networks:
-      - velocity-net
-    command: ["0.0.0.0:6379"]
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
 
-  # ============================================================================
-  # 2. VelocityDB Studio (Next.js Standalone Dark-Mode GUI)
-  # ============================================================================
   velocitydb-studio:
     image: ghcr.io/developer-yasir/velocitydb-studio:latest
     build:
       context: ./studio
       dockerfile: Dockerfile
     container_name: velocitydb-studio
-    restart: always
+    restart: unless-stopped
     ports:
       - "3000:3000"
     environment:
-      - NODE_ENV=production
-      - PORT=3000
+      NEXT_PUBLIC_API_URL: "http://localhost:8080"
+      NEXT_PUBLIC_WS_URL: "ws://localhost:8080"
     depends_on:
-      - velocitydb-engine
-    networks:
-      - velocity-net
-
-  # ============================================================================
-  # 3-Node Distributed Cluster (Profile: cluster)
-  # ============================================================================
-  velocity-node-1:
-    profiles: ["cluster"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: velocity-node-1
-    restart: always
-    ports:
-      - "6379:6379"
-      - "16379:16379"
-    ulimits:
-      memlock: { soft: -1, hard: -1 }
-      nofile: { soft: 1048576, hard: 1048576 }
-    volumes:
-      - node1_data:/opt/velocitydb/data
-    networks:
-      - velocity-net
-    command: ["0.0.0.0:6379"]
-
-  velocity-node-2:
-    profiles: ["cluster"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: velocity-node-2
-    restart: always
-    ports:
-      - "6380:6380"
-      - "16380:16380"
-    ulimits:
-      memlock: { soft: -1, hard: -1 }
-      nofile: { soft: 1048576, hard: 1048576 }
-    volumes:
-      - node2_data:/opt/velocitydb/data
-    networks:
-      - velocity-net
-    command: ["0.0.0.0:6380"]
-
-  velocity-node-3:
-    profiles: ["cluster"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: velocity-node-3
-    restart: always
-    ports:
-      - "6381:6381"
-      - "16381:16381"
-    ulimits:
-      memlock: { soft: -1, hard: -1 }
-      nofile: { soft: 1048576, hard: 1048576 }
-    volumes:
-      - node3_data:/opt/velocitydb/data
-    networks:
-      - velocity-net
-    command: ["0.0.0.0:6381"]
-
-networks:
-  velocity-net:
-    driver: bridge
+      velocitydb:
+        condition: service_healthy
 
 volumes:
-  velocity_engine_data:
-  node1_data:
-  node2_data:
-  node3_data:
+  velocitydb_data:

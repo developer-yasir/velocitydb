@@ -22,8 +22,94 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+/// Ultra-fast deterministic 64-bit FxHash-style hasher for short key lookups (~2ns vs ~25ns SipHash).
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+pub fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(FX_SEED);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(FX_SEED);
+    }
+    h ^ (h >> 32)
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let w = u64::from_ne_bytes(*chunk);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(FX_SEED);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(FX_SEED);
+        }
+        self.0 = h;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+/// Redis-style glob pattern matching supporting `*`, `?`, and `[abc]` character classes.
+pub fn match_glob(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == b'\\' && p + 1 < pattern.len() && pattern[p + 1] == text[t] {
+            p += 2;
+            t += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
 
 /// Wrapper around `f64` providing a total ordering for BTree indexing via `f64::total_cmp`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -171,12 +257,12 @@ pub fn key_slot(key: &[u8]) -> u16 {
 #[inline]
 pub fn bitcount_slice(bytes: &[u8]) -> usize {
     let mut total = 0usize;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let val = u64::from_ne_bytes(chunk.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let val = u64::from_ne_bytes(*chunk);
         total += val.count_ones() as usize;
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         total += b.count_ones() as usize;
     }
     total
@@ -389,7 +475,7 @@ fn estimate_entry_bytes(key: &[u8], value: &CacheValue) -> usize {
         CacheValue::String(s) => s.len(),
         CacheValue::List(l) => l.iter().map(|item| 32 + item.len()).sum(),
         CacheValue::Hash(h) => h.iter().map(|(k, v)| 48 + k.len() + v.len()).sum(),
-        CacheValue::ZSet(z) => z.dict.iter().map(|(m, _)| 64 + m.len()).sum(),
+        CacheValue::ZSet(z) => z.dict.keys().map(|m| 64 + m.len()).sum(),
         CacheValue::Stream(s) => s.entries.iter().map(|e| 32 + e.fields.iter().map(|(f, v)| 32 + f.len() + v.len()).sum::<usize>()).sum(),
     };
     base + val_bytes
@@ -397,9 +483,9 @@ fn estimate_entry_bytes(key: &[u8], value: &CacheValue) -> usize {
 
 /// Internal store representation holding the hash map, intrusive doubly-linked list, and arena.
 #[derive(Debug)]
-struct LocalCacheInner {
+pub struct LocalCacheInner {
     /// Mapping: key bytes -> index in `nodes` arena.
-    map: HashMap<Vec<u8>, usize>,
+    map: FastMap<Vec<u8>, usize>,
     /// Dense, reusable slot arena storing cache nodes.
     nodes: Vec<Option<CacheNode>>,
     /// Free slot indices for O(1) allocation reuse without memory fragmentation.
@@ -428,7 +514,7 @@ struct LocalCacheInner {
 impl LocalCacheInner {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            map: HashMap::with_capacity(capacity),
+            map: HashMap::with_capacity_and_hasher(capacity, FastBuildHasher),
             nodes: Vec::with_capacity(capacity),
             free_slots: Vec::new(),
             lru_head: None,
@@ -578,14 +664,13 @@ impl LocalCacheInner {
 
         while let Some(idx) = curr {
             if let Some(ref node) = self.nodes[idx] {
-                if !volatile_only || node.entry.expires_at.is_some() {
-                    if node.access_count < min_count
-                        || (node.access_count == min_count && node.last_access_tick < oldest_tick)
-                    {
-                        min_count = node.access_count;
-                        oldest_tick = node.last_access_tick;
-                        best_idx = Some(idx);
-                    }
+                if (!volatile_only || node.entry.expires_at.is_some())
+                    && (node.access_count < min_count
+                        || (node.access_count == min_count && node.last_access_tick < oldest_tick))
+                {
+                    min_count = node.access_count;
+                    oldest_tick = node.last_access_tick;
+                    best_idx = Some(idx);
                 }
                 curr = node.lru_prev;
                 samples += 1;
@@ -640,6 +725,1133 @@ impl LocalCacheInner {
         }
 
         true
+    }
+
+    #[inline]
+    fn has_eviction_limits(&self) -> bool {
+        self.max_memory > 0 || self.max_entries > 0
+    }
+
+    #[inline]
+    pub fn set_string(&mut self, key: &[u8], value: &[u8], expires_at: Option<Instant>) {
+        let new_size = 64 + key.len() + value.len();
+
+        if let Some(&idx) = self.map.get(key) {
+            if !self.has_eviction_limits() {
+                if let Some(ref mut node) = self.nodes[idx] {
+                    self.current_memory = self.current_memory.saturating_sub(node.size_bytes) + new_size;
+                    match node.entry.value {
+                        CacheValue::String(ref mut s) => {
+                            s.clear();
+                            s.extend_from_slice(value);
+                        }
+                        _ => {
+                            node.entry.value = CacheValue::String(value.to_vec());
+                        }
+                    }
+                    node.entry.expires_at = expires_at;
+                    node.size_bytes = new_size;
+                }
+                return;
+            }
+
+            let old_size = self.nodes[idx].as_ref().map(|n| n.size_bytes).unwrap_or(0);
+            self.current_memory = self.current_memory.saturating_sub(old_size);
+            self.ensure_capacity(new_size);
+            if let Some(ref mut node) = self.nodes[idx] {
+                match node.entry.value {
+                    CacheValue::String(ref mut s) => {
+                        s.clear();
+                        s.extend_from_slice(value);
+                    }
+                    _ => {
+                        node.entry.value = CacheValue::String(value.to_vec());
+                    }
+                }
+                node.entry.expires_at = expires_at;
+                node.size_bytes = new_size;
+            }
+            self.current_memory += new_size;
+            self.touch_node(idx);
+            return;
+        }
+
+        if self.has_eviction_limits() && !self.ensure_capacity(new_size) {
+            return;
+        }
+
+        let entry = CacheEntry::with_deadline(CacheValue::String(value.to_vec()), expires_at);
+        let idx = self.allocate_slot(key.to_vec(), entry, new_size);
+        self.map.insert(key.to_vec(), idx);
+    }
+
+    pub fn set_nx_string(&mut self, key: &[u8], value: &[u8], expires_at: Option<Instant>) -> bool {
+        if let Some(&idx) = self.map.get(key) {
+            let expired = self.nodes[idx]
+                .as_ref()
+                .and_then(|n| n.entry.expires_at)
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false);
+            if expired {
+                self.map.remove(key);
+                self.free_slot(idx);
+            } else {
+                return false;
+            }
+        }
+        self.set_string(key, value, expires_at);
+        true
+    }
+
+    /// Lock-free / read-only zero-copy fast path. Returns `Err(f)` only if key is expired
+    /// or LRU tracking needs a mutable borrow.
+    #[inline]
+    pub fn try_with_value_read<R, F: FnOnce(&[u8]) -> R>(&self, key: &[u8], f: F) -> Result<Option<R>, F> {
+        if self.has_eviction_limits() {
+            return Err(f);
+        }
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return Ok(None),
+        };
+        if let Some(ref node) = self.nodes[idx] {
+            if let Some(deadline) = node.entry.expires_at {
+                if Instant::now() >= deadline {
+                    return Err(f);
+                }
+            }
+            if let CacheValue::String(ref s) = node.entry.value {
+                return Ok(Some(f(s)));
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    pub fn with_value_mut<R, F: FnOnce(&[u8]) -> R>(&mut self, key: &[u8], f: F) -> Option<R> {
+        let idx = *self.map.get(key)?;
+        let expired = self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false);
+        if expired {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return None;
+        }
+        if self.has_eviction_limits() {
+            self.touch_node(idx);
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::String(ref s) = node.entry.value {
+                return Some(f(s));
+            }
+        }
+        None
+    }
+
+    pub fn incr_by(&mut self, key: &[u8], delta: i64) -> Result<i64, &'static str> {
+        if let Some(&idx) = self.map.get(key) {
+            let expired = self.nodes[idx]
+                .as_ref()
+                .and_then(|n| n.entry.expires_at)
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false);
+            if expired {
+                self.map.remove(key);
+                self.free_slot(idx);
+            } else {
+                let (new_val, old_size, new_size, exp) = {
+                    let node = self.nodes[idx].as_ref().unwrap();
+                    let curr = match &node.entry.value {
+                        CacheValue::String(s) => {
+                            let st = std::str::from_utf8(s)
+                                .map_err(|_| "ERR value is not an integer or out of range")?;
+                            st.parse::<i64>()
+                                .map_err(|_| "ERR value is not an integer or out of range")?
+                        }
+                        _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    };
+                    let nv = curr
+                        .checked_add(delta)
+                        .ok_or("ERR increment or decrement would overflow")?;
+                    let formatted = nv.to_string();
+                    (nv, node.size_bytes, 64 + key.len() + formatted.len(), node.entry.expires_at)
+                };
+                let formatted = new_val.to_string();
+                self.current_memory = self.current_memory.saturating_sub(old_size) + new_size;
+                if let Some(ref mut node) = self.nodes[idx] {
+                    if let CacheValue::String(ref mut s) = node.entry.value {
+                        s.clear();
+                        s.extend_from_slice(formatted.as_bytes());
+                    }
+                    node.entry.expires_at = exp;
+                    node.size_bytes = new_size;
+                }
+                if self.has_eviction_limits() {
+                    self.touch_node(idx);
+                }
+                return Ok(new_val);
+            }
+        }
+        let formatted = delta.to_string();
+        self.set_string(key, formatted.as_bytes(), None);
+        Ok(delta)
+    }
+
+    pub fn del_key(&mut self, key: &[u8]) -> bool {
+        if let Some(idx) = self.map.remove(key) {
+            let was_expired = self.nodes[idx]
+                .as_ref()
+                .and_then(|n| n.entry.expires_at)
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false);
+            self.free_slot(idx);
+            !was_expired
+        } else {
+            false
+        }
+    }
+
+    pub fn contains_key_mut(&mut self, key: &[u8]) -> bool {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return false,
+        };
+        let expired = self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false);
+        if expired {
+            self.map.remove(key);
+            self.free_slot(idx);
+            false
+        } else {
+            true
+        }
+    }
+
+    pub fn expire_key(&mut self, key: &[u8], ttl: Duration) -> bool {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return false,
+        };
+        let now = Instant::now();
+        let is_expired = self.nodes[idx]
+            .as_ref()
+            .map(|n| n.entry.is_expired(now))
+            .unwrap_or(false);
+        if is_expired {
+            self.map.remove(key);
+            self.free_slot(idx);
+            false
+        } else {
+            if let Some(ref mut node) = self.nodes[idx] {
+                node.entry.expires_at = now.checked_add(ttl);
+            }
+            if self.has_eviction_limits() {
+                self.touch_node(idx);
+            }
+            true
+        }
+    }
+
+    pub fn ttl_key(&mut self, key: &[u8]) -> Option<Option<Duration>> {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return None,
+        };
+        let now = Instant::now();
+        let is_expired = self.nodes[idx]
+            .as_ref()
+            .map(|n| n.entry.is_expired(now))
+            .unwrap_or(false);
+        if is_expired {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return None;
+        }
+        if self.has_eviction_limits() {
+            self.touch_node(idx);
+        }
+        self.nodes[idx].as_ref().map(|node| {
+            node.entry
+                .expires_at
+                .map(|deadline| deadline.saturating_duration_since(now))
+        })
+    }
+
+    pub fn type_name(&mut self, key: &[u8]) -> &'static str {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return "none",
+        };
+        let expired = self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false);
+        if expired {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return "none";
+        }
+        match self.nodes[idx].as_ref().map(|n| &n.entry.value) {
+            Some(CacheValue::String(_)) => "string",
+            Some(CacheValue::List(_)) => "list",
+            Some(CacheValue::Hash(_)) => "hash",
+            Some(CacheValue::ZSet(_)) => "zset",
+            Some(CacheValue::Stream(_)) => "stream",
+            None => "none",
+        }
+    }
+
+    pub fn purge_expired(&mut self) -> usize {
+        let now = Instant::now();
+        let mut expired_keys = Vec::new();
+        for (key, &idx) in self.map.iter() {
+            if let Some(ref node) = self.nodes[idx] {
+                if node.entry.is_expired(now) {
+                    expired_keys.push((key.clone(), idx));
+                }
+            }
+        }
+        let purged = expired_keys.len();
+        for (key, idx) in expired_keys {
+            self.map.remove(&key);
+            self.free_slot(idx);
+        }
+        purged
+    }
+
+    pub fn hset(&mut self, key: &[u8], field: &[u8], value: &[u8]) -> bool {
+        let now = Instant::now();
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx].as_ref().map(|n| n.entry.is_expired(now)).unwrap_or(false) {
+                self.map.remove(key);
+                self.free_slot(idx);
+            } else {
+                let update_result = if let Some(ref mut node) = self.nodes[idx] {
+                    if let CacheValue::Hash(ref mut hash) = node.entry.value {
+                        let is_new = hash.insert(field.to_vec(), value.to_vec()).is_none();
+                        let updated_size = estimate_entry_bytes(key, &node.entry.value);
+                        let old_size = node.size_bytes;
+                        node.size_bytes = updated_size;
+                        Some((is_new, old_size, updated_size))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((is_new, old_size, updated_size)) = update_result {
+                    self.current_memory = self.current_memory.saturating_sub(old_size) + updated_size;
+                    if self.has_eviction_limits() {
+                        self.touch_node(idx);
+                    }
+                    return is_new;
+                } else if self.nodes[idx].is_some() {
+                    return false;
+                }
+            }
+        }
+        let mut hash = HashMap::new();
+        hash.insert(field.to_vec(), value.to_vec());
+        let val_payload = CacheValue::Hash(hash);
+        let size = estimate_entry_bytes(key, &val_payload);
+        if self.has_eviction_limits() && !self.ensure_capacity(size) {
+            return false;
+        }
+        let entry = CacheEntry::with_deadline(val_payload, None);
+        let idx = self.allocate_slot(key.to_vec(), entry, size);
+        self.map.insert(key.to_vec(), idx);
+        true
+    }
+
+    pub fn hget(&mut self, key: &[u8], field: &[u8]) -> Option<Vec<u8>> {
+        let idx = *self.map.get(key)?;
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return None;
+        }
+        if self.has_eviction_limits() {
+            self.touch_node(idx);
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::Hash(ref hash) = node.entry.value {
+                return hash.get(field).cloned();
+            }
+        }
+        None
+    }
+
+    pub fn hdel(&mut self, key: &[u8], field: &[u8]) -> bool {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return false,
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return false;
+        }
+        let mut should_remove_key = false;
+        let mut removed = false;
+        let mut mem_delta = None;
+        if let Some(ref mut node) = self.nodes[idx] {
+            if let CacheValue::Hash(ref mut hash) = node.entry.value {
+                removed = hash.remove(field).is_some();
+                if hash.is_empty() {
+                    should_remove_key = true;
+                } else {
+                    let updated_size = estimate_entry_bytes(key, &node.entry.value);
+                    let old_size = node.size_bytes;
+                    node.size_bytes = updated_size;
+                    mem_delta = Some((old_size, updated_size));
+                }
+            }
+        }
+        if let Some((old_size, updated_size)) = mem_delta {
+            self.current_memory = self.current_memory.saturating_sub(old_size) + updated_size;
+        }
+        if should_remove_key {
+            self.map.remove(key);
+            self.free_slot(idx);
+        } else if removed && self.has_eviction_limits() {
+            self.touch_node(idx);
+        }
+        removed
+    }
+
+    pub fn hlen(&mut self, key: &[u8]) -> usize {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return 0,
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return 0;
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::Hash(ref hash) = node.entry.value {
+                return hash.len();
+            }
+        }
+        0
+    }
+
+    pub fn hgetall(&mut self, key: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let idx = *self.map.get(key)?;
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return None;
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::Hash(ref hash) = node.entry.value {
+                return Some(hash.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            }
+        }
+        None
+    }
+
+    pub fn lpush(&mut self, key: &[u8], value: &[u8]) -> usize {
+        self.list_push(key, value, true)
+    }
+
+    pub fn rpush(&mut self, key: &[u8], value: &[u8]) -> usize {
+        self.list_push(key, value, false)
+    }
+
+    fn list_push(&mut self, key: &[u8], value: &[u8], front: bool) -> usize {
+        let now = Instant::now();
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx].as_ref().map(|n| n.entry.is_expired(now)).unwrap_or(false) {
+                self.map.remove(key);
+                self.free_slot(idx);
+            } else {
+                let update_result = if let Some(ref mut node) = self.nodes[idx] {
+                    if let CacheValue::List(ref mut list) = node.entry.value {
+                        if front {
+                            list.push_front(value.to_vec());
+                        } else {
+                            list.push_back(value.to_vec());
+                        }
+                        let len = list.len();
+                        let updated_size = estimate_entry_bytes(key, &node.entry.value);
+                        let old_size = node.size_bytes;
+                        node.size_bytes = updated_size;
+                        Some((len, old_size, updated_size))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((len, old_size, updated_size)) = update_result {
+                    self.current_memory = self.current_memory.saturating_sub(old_size) + updated_size;
+                    if self.has_eviction_limits() {
+                        self.touch_node(idx);
+                    }
+                    return len;
+                } else if self.nodes[idx].is_some() {
+                    return 0;
+                }
+            }
+        }
+        let mut list = VecDeque::new();
+        if front {
+            list.push_front(value.to_vec());
+        } else {
+            list.push_back(value.to_vec());
+        }
+        let val_payload = CacheValue::List(list);
+        let size = estimate_entry_bytes(key, &val_payload);
+        if self.has_eviction_limits() && !self.ensure_capacity(size) {
+            return 0;
+        }
+        let entry = CacheEntry::with_deadline(val_payload, None);
+        let idx = self.allocate_slot(key.to_vec(), entry, size);
+        self.map.insert(key.to_vec(), idx);
+        1
+    }
+
+    pub fn lpop(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.list_pop(key, true)
+    }
+
+    pub fn rpop(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.list_pop(key, false)
+    }
+
+    fn list_pop(&mut self, key: &[u8], front: bool) -> Option<Vec<u8>> {
+        let idx = *self.map.get(key)?;
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return None;
+        }
+        let mut should_remove_key = false;
+        let mut val = None;
+        let mut mem_delta = None;
+        if let Some(ref mut node) = self.nodes[idx] {
+            if let CacheValue::List(ref mut list) = node.entry.value {
+                val = if front { list.pop_front() } else { list.pop_back() };
+                if list.is_empty() {
+                    should_remove_key = true;
+                } else {
+                    let updated_size = estimate_entry_bytes(key, &node.entry.value);
+                    let old_size = node.size_bytes;
+                    node.size_bytes = updated_size;
+                    mem_delta = Some((old_size, updated_size));
+                }
+            }
+        }
+        if let Some((old_size, updated_size)) = mem_delta {
+            self.current_memory = self.current_memory.saturating_sub(old_size) + updated_size;
+        }
+        if should_remove_key {
+            self.map.remove(key);
+            self.free_slot(idx);
+        } else if val.is_some() && self.has_eviction_limits() {
+            self.touch_node(idx);
+        }
+        val
+    }
+
+    pub fn llen(&mut self, key: &[u8]) -> usize {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return 0,
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return 0;
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::List(ref list) = node.entry.value {
+                return list.len();
+            }
+        }
+        0
+    }
+
+    pub fn lrange(&mut self, key: &[u8], start: i64, stop: i64) -> Vec<Vec<u8>> {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return Vec::new(),
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return Vec::new();
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::List(ref list) = node.entry.value {
+                let len = list.len();
+                if len == 0 {
+                    return Vec::new();
+                }
+                let s = if start < 0 { (len as i64 + start).max(0) as usize } else { start as usize };
+                let e = if stop < 0 { (len as i64 + stop).max(0) as usize } else { stop as usize };
+                if s >= len || s > e {
+                    return Vec::new();
+                }
+                let e = e.min(len - 1);
+                return list.range(s..=e).cloned().collect();
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn lindex(&mut self, key: &[u8], index: i64) -> Option<Vec<u8>> {
+        let idx = *self.map.get(key)?;
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return None;
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::List(ref list) = node.entry.value {
+                let len = list.len();
+                if len == 0 {
+                    return None;
+                }
+                let pos = if index < 0 {
+                    let p = len as i64 + index;
+                    if p < 0 {
+                        return None;
+                    }
+                    p as usize
+                } else {
+                    index as usize
+                };
+                return list.get(pos).cloned();
+            }
+        }
+        None
+    }
+
+    pub fn zadd(&mut self, key: &[u8], score: f64, member: &[u8]) -> bool {
+        let now = Instant::now();
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx].as_ref().map(|n| n.entry.is_expired(now)).unwrap_or(false) {
+                self.map.remove(key);
+                self.free_slot(idx);
+            } else {
+                let update_result = if let Some(ref mut node) = self.nodes[idx] {
+                    if let CacheValue::ZSet(ref mut zset) = node.entry.value {
+                        let is_new = zset.add(score, member);
+                        let updated_size = estimate_entry_bytes(key, &node.entry.value);
+                        let old_size = node.size_bytes;
+                        node.size_bytes = updated_size;
+                        Some((is_new, old_size, updated_size))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((is_new, old_size, updated_size)) = update_result {
+                    self.current_memory = self.current_memory.saturating_sub(old_size) + updated_size;
+                    if self.has_eviction_limits() {
+                        self.touch_node(idx);
+                    }
+                    return is_new;
+                } else if self.nodes[idx].is_some() {
+                    return false;
+                }
+            }
+        }
+        let mut zset = ZSetData::new();
+        zset.add(score, member);
+        let val_payload = CacheValue::ZSet(zset);
+        let size = estimate_entry_bytes(key, &val_payload);
+        if self.has_eviction_limits() && !self.ensure_capacity(size) {
+            return false;
+        }
+        let entry = CacheEntry::with_deadline(val_payload, None);
+        let idx = self.allocate_slot(key.to_vec(), entry, size);
+        self.map.insert(key.to_vec(), idx);
+        true
+    }
+
+    pub fn zscore(&mut self, key: &[u8], member: &[u8]) -> Option<f64> {
+        let idx = *self.map.get(key)?;
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return None;
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::ZSet(ref zset) = node.entry.value {
+                return zset.score(member);
+            }
+        }
+        None
+    }
+
+    pub fn zrem(&mut self, key: &[u8], member: &[u8]) -> bool {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return false,
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return false;
+        }
+        let mut should_remove_key = false;
+        let mut removed = false;
+        let mut mem_delta = None;
+        if let Some(ref mut node) = self.nodes[idx] {
+            if let CacheValue::ZSet(ref mut zset) = node.entry.value {
+                removed = zset.remove(member);
+                if zset.is_empty() {
+                    should_remove_key = true;
+                } else {
+                    let updated_size = estimate_entry_bytes(key, &node.entry.value);
+                    let old_size = node.size_bytes;
+                    node.size_bytes = updated_size;
+                    mem_delta = Some((old_size, updated_size));
+                }
+            }
+        }
+        if let Some((old_size, updated_size)) = mem_delta {
+            self.current_memory = self.current_memory.saturating_sub(old_size) + updated_size;
+        }
+        if should_remove_key {
+            self.map.remove(key);
+            self.free_slot(idx);
+        } else if removed && self.has_eviction_limits() {
+            self.touch_node(idx);
+        }
+        removed
+    }
+
+    pub fn zcard(&mut self, key: &[u8]) -> usize {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return 0,
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return 0;
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::ZSet(ref zset) = node.entry.value {
+                return zset.len();
+            }
+        }
+        0
+    }
+
+    pub fn zrange(&mut self, key: &[u8], start: i64, stop: i64, rev: bool) -> Vec<(Vec<u8>, f64)> {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return Vec::new(),
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return Vec::new();
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::ZSet(ref zset) = node.entry.value {
+                let len = zset.len();
+                if len == 0 {
+                    return Vec::new();
+                }
+                let s = if start < 0 { (len as i64 + start).max(0) as usize } else { start as usize };
+                let e = if stop < 0 { (len as i64 + stop).max(0) as usize } else { stop as usize };
+                if s >= len || s > e {
+                    return Vec::new();
+                }
+                let count = (e.min(len - 1) - s) + 1;
+                if rev {
+                    return zset.tree.iter().rev().skip(s).take(count).map(|(sc, m)| (m.clone(), sc.0)).collect();
+                } else {
+                    return zset.tree.iter().skip(s).take(count).map(|(sc, m)| (m.clone(), sc.0)).collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn zrangebyscore(&mut self, key: &[u8], min: f64, max: f64) -> Vec<(Vec<u8>, f64)> {
+        let idx = match self.map.get(key) {
+            Some(&i) => i,
+            None => return Vec::new(),
+        };
+        if self.nodes[idx]
+            .as_ref()
+            .and_then(|n| n.entry.expires_at)
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            self.map.remove(key);
+            self.free_slot(idx);
+            return Vec::new();
+        }
+        if let Some(ref node) = self.nodes[idx] {
+            if let CacheValue::ZSet(ref zset) = node.entry.value {
+                let min_bound = (OrderedFloat(min), Vec::new());
+                return zset
+                    .tree
+                    .range(min_bound..)
+                    .take_while(|(score, _)| score.0 <= max)
+                    .map(|(score, member)| (member.clone(), score.0))
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn setbit(&mut self, key: &[u8], offset: usize, value: u8) -> Result<u8, &'static str> {
+        if value != 0 && value != 1 {
+            return Err("ERR bit is not an integer or out of range");
+        }
+        if offset >= 536_870_912 * 8 {
+            return Err("ERR bit offset is not an integer or out of range");
+        }
+        let byte_index = offset / 8;
+        let bit_offset = 7 - (offset % 8);
+        let mask = 1u8 << bit_offset;
+        let now = Instant::now();
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx].as_ref().map(|n| n.entry.is_expired(now)).unwrap_or(true) {
+                self.free_slot(idx);
+                self.map.remove(key);
+            } else {
+                let (old_bit, delta) = {
+                    let node = self.nodes[idx].as_mut().unwrap();
+                    match &mut node.entry.value {
+                        CacheValue::String(ref mut bytes) => {
+                            let old_len = bytes.len();
+                            if bytes.len() <= byte_index {
+                                bytes.resize(byte_index + 1, 0);
+                            }
+                            let old_bit = (bytes[byte_index] >> bit_offset) & 1;
+                            if value == 1 {
+                                bytes[byte_index] |= mask;
+                            } else {
+                                bytes[byte_index] &= !mask;
+                            }
+                            let delta = bytes.len().saturating_sub(old_len);
+                            node.size_bytes += delta;
+                            (old_bit, delta)
+                        }
+                        _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    }
+                };
+                self.current_memory += delta;
+                if self.has_eviction_limits() {
+                    self.touch_node(idx);
+                }
+                return Ok(old_bit);
+            }
+        }
+        let mut bytes = vec![0u8; byte_index + 1];
+        if value == 1 {
+            bytes[byte_index] |= mask;
+        }
+        let val_payload = CacheValue::String(bytes);
+        let new_size = estimate_entry_bytes(key, &val_payload);
+        if self.has_eviction_limits() && !self.ensure_capacity(new_size) {
+            return Err("OOM command not allowed when used memory > 'maxmemory'");
+        }
+        let entry = CacheEntry::with_deadline(val_payload, None);
+        let slot = self.allocate_slot(key.to_vec(), entry, new_size);
+        self.map.insert(key.to_vec(), slot);
+        Ok(0)
+    }
+
+    pub fn getbit(&mut self, key: &[u8], offset: usize) -> u8 {
+        let byte_index = offset / 8;
+        let bit_offset = 7 - (offset % 8);
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx]
+                .as_ref()
+                .and_then(|n| n.entry.expires_at)
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false)
+            {
+                self.free_slot(idx);
+                self.map.remove(key);
+                return 0;
+            }
+            if let Some(ref node) = self.nodes[idx] {
+                if let CacheValue::String(ref bytes) = node.entry.value {
+                    if byte_index < bytes.len() {
+                        return (bytes[byte_index] >> bit_offset) & 1;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    pub fn bitcount(&mut self, key: &[u8], start: Option<isize>, end: Option<isize>) -> usize {
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx]
+                .as_ref()
+                .and_then(|n| n.entry.expires_at)
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false)
+            {
+                self.free_slot(idx);
+                self.map.remove(key);
+                return 0;
+            }
+            if let Some(ref node) = self.nodes[idx] {
+                if let CacheValue::String(ref bytes) = node.entry.value {
+                    if bytes.is_empty() {
+                        return 0;
+                    }
+                    let len = bytes.len() as isize;
+                    let (s, e) = match (start, end) {
+                        (Some(st), Some(en)) => (
+                            if st < 0 { (len + st).max(0) } else { st.min(len) } as usize,
+                            if en < 0 { (len + en).max(0) } else { en.min(len - 1) } as usize,
+                        ),
+                        (Some(st), None) => (
+                            if st < 0 { (len + st).max(0) } else { st.min(len) } as usize,
+                            (len - 1) as usize,
+                        ),
+                        _ => (0, (len - 1) as usize),
+                    };
+                    if s <= e && s < bytes.len() {
+                        let e_bounded = e.min(bytes.len() - 1);
+                        return bitcount_slice(&bytes[s..=e_bounded]);
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    pub fn xadd(
+        &mut self,
+        key: &[u8],
+        id_req: Option<StreamId>,
+        fields: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<StreamId, &'static str> {
+        let now = Instant::now();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let resolve_id = |last: Option<StreamId>, req: Option<StreamId>| -> Result<StreamId, &'static str> {
+            match req {
+                None => match last {
+                    None => Ok(StreamId::new(now_ms, 0)),
+                    Some(last_id) => {
+                        if now_ms > last_id.ms {
+                            Ok(StreamId::new(now_ms, 0))
+                        } else {
+                            Ok(StreamId::new(last_id.ms, last_id.seq + 1))
+                        }
+                    }
+                },
+                Some(req_id) if req_id.seq == u64::MAX => match last {
+                    None => Ok(StreamId::new(req_id.ms, if req_id.ms == 0 { 1 } else { 0 })),
+                    Some(last_id) => {
+                        if req_id.ms < last_id.ms {
+                            Err("ERR The ID specified in XADD is equal or smaller than the target stream top item")
+                        } else if req_id.ms == last_id.ms {
+                            Ok(StreamId::new(req_id.ms, last_id.seq + 1))
+                        } else {
+                            Ok(StreamId::new(req_id.ms, 0))
+                        }
+                    }
+                },
+                Some(req_id) => {
+                    if req_id.ms == 0 && req_id.seq == 0 {
+                        return Err("ERR The ID specified in XADD must be greater than 0-0");
+                    }
+                    if let Some(last_id) = last {
+                        if req_id <= last_id {
+                            return Err("ERR The ID specified in XADD is equal or smaller than the target stream top item");
+                        }
+                    }
+                    Ok(req_id)
+                }
+            }
+        };
+
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx].as_ref().map(|n| n.entry.is_expired(now)).unwrap_or(true) {
+                self.free_slot(idx);
+                self.map.remove(key);
+            } else {
+                let (final_id, added_bytes) = {
+                    let node = self.nodes[idx].as_mut().unwrap();
+                    match &mut node.entry.value {
+                        CacheValue::Stream(ref mut stream_data) => {
+                            let final_id = resolve_id(stream_data.last_id, id_req)?;
+                            let added_bytes = 32 + fields.iter().map(|(f, v)| 32 + f.len() + v.len()).sum::<usize>();
+                            stream_data.entries.push(StreamEntry { id: final_id, fields });
+                            stream_data.last_id = Some(final_id);
+                            node.size_bytes += added_bytes;
+                            (final_id, added_bytes)
+                        }
+                        _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    }
+                };
+                self.current_memory += added_bytes;
+                if self.has_eviction_limits() {
+                    self.touch_node(idx);
+                }
+                return Ok(final_id);
+            }
+        }
+
+        let final_id = resolve_id(None, id_req)?;
+        let mut stream_data = StreamData::new();
+        stream_data.entries.push(StreamEntry { id: final_id, fields });
+        stream_data.last_id = Some(final_id);
+        let val_payload = CacheValue::Stream(stream_data);
+        let new_size = estimate_entry_bytes(key, &val_payload);
+        if self.has_eviction_limits() && !self.ensure_capacity(new_size) {
+            return Err("OOM command not allowed when used memory > 'maxmemory'");
+        }
+        let entry = CacheEntry::with_deadline(val_payload, None);
+        let slot = self.allocate_slot(key.to_vec(), entry, new_size);
+        self.map.insert(key.to_vec(), slot);
+        Ok(final_id)
+    }
+
+    pub fn xread_one(&mut self, key: &[u8], start_id: StreamId, count: Option<usize>) -> Vec<StreamEntry> {
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx]
+                .as_ref()
+                .and_then(|n| n.entry.expires_at)
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false)
+            {
+                self.free_slot(idx);
+                self.map.remove(key);
+                return Vec::new();
+            }
+            if let Some(ref node) = self.nodes[idx] {
+                if let CacheValue::Stream(ref s) = node.entry.value {
+                    return s.xread(start_id, count).into_iter().cloned().collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn xrange(&mut self, key: &[u8], start: StreamId, end: StreamId, count: Option<usize>) -> Vec<StreamEntry> {
+        if let Some(&idx) = self.map.get(key) {
+            if self.nodes[idx]
+                .as_ref()
+                .and_then(|n| n.entry.expires_at)
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false)
+            {
+                self.free_slot(idx);
+                self.map.remove(key);
+                return Vec::new();
+            }
+            if let Some(ref node) = self.nodes[idx] {
+                if let CacheValue::Stream(ref s) = node.entry.value {
+                    return s.xrange(start, end, count).into_iter().cloned().collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn xlen(&self, key: &[u8]) -> usize {
+        if let Some(&idx) = self.map.get(key) {
+            if let Some(ref node) = self.nodes[idx] {
+                if let Some(d) = node.entry.expires_at {
+                    if Instant::now() >= d {
+                        return 0;
+                    }
+                }
+                if let CacheValue::Stream(ref s) = node.entry.value {
+                    return s.len();
+                }
+            }
+        }
+        0
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free_slots.clear();
+        self.lru_head = None;
+        self.lru_tail = None;
+        self.current_memory = 0;
     }
 }
 
@@ -733,67 +1945,13 @@ impl LocalCache {
 
     /// Stores a raw string value without expiration.
     pub fn set(&self, key: &[u8], value: &[u8]) {
-        let mut inner = self.inner.borrow_mut();
-        let val_payload = CacheValue::String(value.to_vec());
-        let new_size = estimate_entry_bytes(key, &val_payload);
-
-        // Update existing key
-        if let Some(&idx) = inner.map.get(key) {
-            let old_size = inner.nodes[idx].as_ref().map(|n| n.size_bytes).unwrap_or(0);
-            inner.current_memory = inner.current_memory.saturating_sub(old_size);
-            inner.ensure_capacity(new_size);
-
-            if let Some(ref mut node) = inner.nodes[idx] {
-                node.entry.value = val_payload;
-                node.entry.expires_at = None;
-                node.size_bytes = new_size;
-            }
-            inner.current_memory += new_size;
-            inner.touch_node(idx);
-            return;
-        }
-
-        // Insert new key with synchronous inline eviction
-        if !inner.ensure_capacity(new_size) {
-            return; // NoEviction policy rejection
-        }
-
-        let entry = CacheEntry::new_string(value.to_vec());
-        let idx = inner.allocate_slot(key.to_vec(), entry, new_size);
-        inner.map.insert(key.to_vec(), idx);
+        self.inner.borrow_mut().set_string(key, value, None);
     }
 
     /// Stores a raw string value with a relative Time-to-Live (TTL).
     pub fn set_with_ttl(&self, key: &[u8], value: &[u8], ttl: Duration) {
         let expires_at = Instant::now().checked_add(ttl);
-        let mut inner = self.inner.borrow_mut();
-        let val_payload = CacheValue::String(value.to_vec());
-        let new_size = estimate_entry_bytes(key, &val_payload);
-
-        // Update existing key
-        if let Some(&idx) = inner.map.get(key) {
-            let old_size = inner.nodes[idx].as_ref().map(|n| n.size_bytes).unwrap_or(0);
-            inner.current_memory = inner.current_memory.saturating_sub(old_size);
-            inner.ensure_capacity(new_size);
-
-            if let Some(ref mut node) = inner.nodes[idx] {
-                node.entry.value = val_payload;
-                node.entry.expires_at = expires_at;
-                node.size_bytes = new_size;
-            }
-            inner.current_memory += new_size;
-            inner.touch_node(idx);
-            return;
-        }
-
-        // Insert new key with synchronous inline eviction
-        if !inner.ensure_capacity(new_size) {
-            return;
-        }
-
-        let entry = CacheEntry::with_deadline(val_payload, expires_at);
-        let idx = inner.allocate_slot(key.to_vec(), entry, new_size);
-        inner.map.insert(key.to_vec(), idx);
+        self.inner.borrow_mut().set_string(key, value, expires_at);
     }
 
     /// Retrieves a cloned copy of the raw string value associated with `key`.
@@ -2249,6 +3407,499 @@ impl LocalCache {
                 if !node.entry.is_expired(now) {
                     let ttl = node.entry.expires_at.map(|exp| exp.saturating_duration_since(now));
                     f(&node.key, &node.entry.value, ttl);
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot metadata for a live key (used by Studio REST API & inspection).
+#[derive(Debug, Clone)]
+pub struct KeySnapshot {
+    pub key: Vec<u8>,
+    pub key_type: &'static str,
+    pub ttl_seconds: Option<u64>,
+    pub size_bytes: usize,
+    pub preview_value: String,
+}
+
+const SHARED_SHARDS: usize = 256;
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct CacheShard {
+    lock: RwLock<LocalCacheInner>,
+}
+
+impl CacheShard {
+    fn new(capacity: usize) -> Self {
+        Self {
+            lock: RwLock::new(LocalCacheInner::with_capacity(capacity)),
+        }
+    }
+}
+
+/// Thread-safe, cache-line-aligned 256-shard cache shared across all Glommio CPU cores.
+///
+/// Eliminates the `SO_REUSEPORT` split-brain database issue while keeping read lookups
+/// lock-free-parallel under `RwLock::read()` and confining write contention to `1 / 256` shards.
+#[derive(Debug, Clone)]
+pub struct SharedCache {
+    shards: Arc<Vec<CacheShard>>,
+}
+
+impl Default for SharedCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedCache {
+    pub fn new() -> Self {
+        Self::with_shard_capacity(64)
+    }
+
+    pub fn with_shard_capacity(cap_per_shard: usize) -> Self {
+        let mut shards = Vec::with_capacity(SHARED_SHARDS);
+        for _ in 0..SHARED_SHARDS {
+            shards.push(CacheShard::new(cap_per_shard));
+        }
+        Self {
+            shards: Arc::new(shards),
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &[u8]) -> &CacheShard {
+        let idx = (fast_hash_bytes(key) as usize) & (SHARED_SHARDS - 1);
+        &self.shards[idx]
+    }
+
+    #[inline]
+    pub fn set(&self, key: &[u8], value: &[u8]) {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.set_string(key, value, None);
+    }
+
+    #[inline]
+    pub fn set_with_ttl(&self, key: &[u8], value: &[u8], ttl: Duration) {
+        let expires_at = Instant::now().checked_add(ttl);
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.set_string(key, value, expires_at);
+    }
+
+    pub fn set_nx(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> bool {
+        let expires_at = ttl.and_then(|d| Instant::now().checked_add(d));
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.set_nx_string(key, value, expires_at)
+    }
+
+    #[inline]
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.with_value(key, |v| v.to_vec())
+    }
+
+    #[inline]
+    pub fn with_value<R, F: FnOnce(&[u8]) -> R>(&self, key: &[u8], f: F) -> Option<R> {
+        let shard = self.shard_for(key);
+        let fallback_f = {
+            let guard = shard.lock.read().unwrap();
+            match guard.try_with_value_read(key, f) {
+                Ok(res) => return res,
+                Err(f) => f,
+            }
+        };
+        let mut guard = shard.lock.write().unwrap();
+        guard.with_value_mut(key, fallback_f)
+    }
+
+    #[inline]
+    pub fn del(&self, key: &[u8]) -> bool {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.del_key(key)
+    }
+
+    pub fn contains_key(&self, key: &[u8]) -> bool {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.contains_key_mut(key)
+    }
+
+    pub fn expire(&self, key: &[u8], ttl: Duration) -> bool {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.expire_key(key, ttl)
+    }
+
+    pub fn ttl(&self, key: &[u8]) -> Option<Option<Duration>> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.ttl_key(key)
+    }
+
+    pub fn incr_by(&self, key: &[u8], delta: i64) -> Result<i64, &'static str> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.incr_by(key, delta)
+    }
+
+    pub fn type_name(&self, key: &[u8]) -> &'static str {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.type_name(key)
+    }
+
+    pub fn hset(&self, key: &[u8], field: &[u8], value: &[u8]) -> bool {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.hset(key, field, value)
+    }
+
+    pub fn hget(&self, key: &[u8], field: &[u8]) -> Option<Vec<u8>> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.hget(key, field)
+    }
+
+    pub fn hdel(&self, key: &[u8], field: &[u8]) -> bool {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.hdel(key, field)
+    }
+
+    pub fn hexists(&self, key: &[u8], field: &[u8]) -> bool {
+        self.hget(key, field).is_some()
+    }
+
+    pub fn hlen(&self, key: &[u8]) -> usize {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.hlen(key)
+    }
+
+    pub fn hgetall(&self, key: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.hgetall(key)
+    }
+
+    pub fn lpush(&self, key: &[u8], value: &[u8]) -> usize {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.lpush(key, value)
+    }
+
+    pub fn rpush(&self, key: &[u8], value: &[u8]) -> usize {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.rpush(key, value)
+    }
+
+    pub fn lpop(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.lpop(key)
+    }
+
+    pub fn rpop(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.rpop(key)
+    }
+
+    pub fn llen(&self, key: &[u8]) -> usize {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.llen(key)
+    }
+
+    pub fn lrange(&self, key: &[u8], start: i64, stop: i64) -> Vec<Vec<u8>> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.lrange(key, start, stop)
+    }
+
+    pub fn lindex(&self, key: &[u8], index: i64) -> Option<Vec<u8>> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.lindex(key, index)
+    }
+
+    pub fn zadd(&self, key: &[u8], score: f64, member: &[u8]) -> bool {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.zadd(key, score, member)
+    }
+
+    pub fn zscore(&self, key: &[u8], member: &[u8]) -> Option<f64> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.zscore(key, member)
+    }
+
+    pub fn zrem(&self, key: &[u8], member: &[u8]) -> bool {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.zrem(key, member)
+    }
+
+    pub fn zcard(&self, key: &[u8]) -> usize {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.zcard(key)
+    }
+
+    pub fn zrange(&self, key: &[u8], start: i64, stop: i64) -> Vec<(Vec<u8>, f64)> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.zrange(key, start, stop, false)
+    }
+
+    pub fn zrevrange(&self, key: &[u8], start: i64, stop: i64) -> Vec<(Vec<u8>, f64)> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.zrange(key, start, stop, true)
+    }
+
+    pub fn zrangebyscore(&self, key: &[u8], min: f64, max: f64) -> Vec<(Vec<u8>, f64)> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.zrangebyscore(key, min, max)
+    }
+
+    pub fn setbit(&self, key: &[u8], offset: usize, value: u8) -> Result<u8, &'static str> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.setbit(key, offset, value)
+    }
+
+    pub fn getbit(&self, key: &[u8], offset: usize) -> u8 {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.getbit(key, offset)
+    }
+
+    pub fn bitcount(&self, key: &[u8], start: Option<isize>, end: Option<isize>) -> usize {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.bitcount(key, start, end)
+    }
+
+    pub fn xadd(
+        &self,
+        key: &[u8],
+        id_req: Option<StreamId>,
+        fields: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<StreamId, &'static str> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.xadd(key, id_req, fields)
+    }
+
+    pub fn xread(&self, streams: &[(&[u8], StreamId)], count: Option<usize>) -> Vec<(Vec<u8>, Vec<StreamEntry>)> {
+        let mut results = Vec::new();
+        for &(k, start_id) in streams {
+            let mut inner = self.shard_for(k).lock.write().unwrap();
+            let entries = inner.xread_one(k, start_id, count);
+            if !entries.is_empty() {
+                results.push((k.to_vec(), entries));
+            }
+        }
+        results
+    }
+
+    pub fn xrange(&self, key: &[u8], start: StreamId, end: StreamId, count: Option<usize>) -> Vec<StreamEntry> {
+        let mut inner = self.shard_for(key).lock.write().unwrap();
+        inner.xrange(key, start, end, count)
+    }
+
+    pub fn xlen(&self, key: &[u8]) -> usize {
+        let inner = self.shard_for(key).lock.read().unwrap();
+        inner.xlen(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock.read().unwrap().map.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.lock.read().unwrap().map.is_empty())
+    }
+
+    pub fn memory_usage(&self) -> usize {
+        self.shards.iter().map(|s| s.lock.read().unwrap().current_memory).sum()
+    }
+
+    pub fn evictions_count(&self) -> usize {
+        self.shards.iter().map(|s| s.lock.read().unwrap().evictions).sum()
+    }
+
+    pub fn set_max_memory(&self, total_bytes: usize) {
+        let per_shard = if total_bytes == 0 { 0 } else { (total_bytes / SHARED_SHARDS).max(256) };
+        for shard in self.shards.iter() {
+            let mut inner = shard.lock.write().unwrap();
+            inner.max_memory = per_shard;
+            if per_shard > 0 {
+                inner.ensure_capacity(0);
+            }
+        }
+    }
+
+    pub fn set_max_entries(&self, total_entries: usize) {
+        let per_shard = if total_entries == 0 { 0 } else { (total_entries / SHARED_SHARDS).max(1) };
+        for shard in self.shards.iter() {
+            let mut inner = shard.lock.write().unwrap();
+            inner.max_entries = per_shard;
+            if per_shard > 0 {
+                inner.ensure_capacity(0);
+            }
+        }
+    }
+
+    pub fn set_eviction_policy(&self, policy: EvictionPolicy) {
+        for shard in self.shards.iter() {
+            shard.lock.write().unwrap().policy = policy;
+        }
+    }
+
+    pub fn max_memory(&self) -> usize {
+        self.shards.iter().map(|s| s.lock.read().unwrap().max_memory).sum()
+    }
+
+    pub fn eviction_policy(&self) -> EvictionPolicy {
+        self.shards[0].lock.read().unwrap().policy
+    }
+
+    pub fn clear(&self) {
+        for shard in self.shards.iter() {
+            shard.lock.write().unwrap().clear();
+        }
+    }
+
+    pub fn purge_expired(&self) -> usize {
+        let mut total = 0;
+        for shard in self.shards.iter() {
+            total += shard.lock.write().unwrap().purge_expired();
+        }
+        total
+    }
+
+    pub fn keys_matching(&self, pattern: &[u8], limit: usize) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let inner = shard.lock.read().unwrap();
+            for (k, &idx) in inner.map.iter() {
+                if let Some(ref node) = inner.nodes[idx] {
+                    if !node.entry.is_expired(now) && match_glob(pattern, k) {
+                        out.push(k.clone());
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn scan(&self, cursor: usize, pattern: Option<&[u8]>, count: usize) -> (usize, Vec<Vec<u8>>) {
+        let now = Instant::now();
+        let mut results = Vec::with_capacity(count);
+        let mut shard_idx = cursor;
+        while shard_idx < SHARED_SHARDS {
+            let inner = self.shards[shard_idx].lock.read().unwrap();
+            for (k, &idx) in inner.map.iter() {
+                if let Some(ref node) = inner.nodes[idx] {
+                    if !node.entry.is_expired(now) && pattern.is_none_or(|p| match_glob(p, k)) {
+                        results.push(k.clone());
+                    }
+                }
+            }
+            shard_idx += 1;
+            if results.len() >= count {
+                break;
+            }
+        }
+        let next_cursor = if shard_idx >= SHARED_SHARDS { 0 } else { shard_idx };
+        (next_cursor, results)
+    }
+
+    pub fn snapshot_keys(&self, limit: usize) -> Vec<KeySnapshot> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let inner = shard.lock.read().unwrap();
+            for &idx in inner.map.values() {
+                if let Some(ref node) = inner.nodes[idx] {
+                    if node.entry.is_expired(now) {
+                        continue;
+                    }
+                    let (key_type, preview_value) = match &node.entry.value {
+                        CacheValue::String(s) => {
+                            let p = if s.len() > 2048 {
+                                format!("{}... ({} bytes)", String::from_utf8_lossy(&s[..2048]), s.len())
+                            } else {
+                                String::from_utf8_lossy(s).into_owned()
+                            };
+                            ("string", p)
+                        }
+                        CacheValue::Hash(h) => ("hash", format!("{{{} fields}}", h.len())),
+                        CacheValue::List(l) => ("list", format!("[{} items]", l.len())),
+                        CacheValue::ZSet(z) => ("zset", format!("({} members)", z.len())),
+                        CacheValue::Stream(st) => ("stream", format!("stream({} entries)", st.len())),
+                    };
+                    let ttl_seconds = node
+                        .entry
+                        .expires_at
+                        .map(|exp| exp.saturating_duration_since(now).as_secs());
+                    out.push(KeySnapshot {
+                        key: node.key.clone(),
+                        key_type,
+                        ttl_seconds,
+                        size_bytes: node.size_bytes,
+                        preview_value,
+                    });
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_key_snapshot(&self, key: &[u8]) -> Option<KeySnapshot> {
+        let now = Instant::now();
+        let inner = self.shard_for(key).lock.read().unwrap();
+        let &idx = inner.map.get(key)?;
+        let node = inner.nodes[idx].as_ref()?;
+        if node.entry.is_expired(now) {
+            return None;
+        }
+        let (key_type, preview_value) = match &node.entry.value {
+            CacheValue::String(s) => ("string", String::from_utf8_lossy(s).into_owned()),
+            CacheValue::Hash(h) => {
+                let items: Vec<String> = h
+                    .iter()
+                    .take(50)
+                    .map(|(f, v)| format!("{}: {}", String::from_utf8_lossy(f), String::from_utf8_lossy(v)))
+                    .collect();
+                ("hash", items.join("\n"))
+            }
+            CacheValue::List(l) => {
+                let items: Vec<String> = l.iter().take(50).map(|v| String::from_utf8_lossy(v).into_owned()).collect();
+                ("list", items.join("\n"))
+            }
+            CacheValue::ZSet(z) => {
+                let items: Vec<String> = z
+                    .tree
+                    .iter()
+                    .take(50)
+                    .map(|(sc, m)| format!("{} ({})", String::from_utf8_lossy(m), sc.0))
+                    .collect();
+                ("zset", items.join("\n"))
+            }
+            CacheValue::Stream(st) => ("stream", format!("stream({} entries)", st.len())),
+        };
+        let ttl_seconds = node
+            .entry
+            .expires_at
+            .map(|exp| exp.saturating_duration_since(now).as_secs());
+        Some(KeySnapshot {
+            key: node.key.clone(),
+            key_type,
+            ttl_seconds,
+            size_bytes: node.size_bytes,
+            preview_value,
+        })
+    }
+
+    pub fn for_each<F>(&self, mut f: F)
+    where
+        F: FnMut(&[u8], &CacheValue, Option<Duration>),
+    {
+        let now = Instant::now();
+        for shard in self.shards.iter() {
+            let inner = shard.lock.read().unwrap();
+            for &idx in inner.map.values() {
+                if let Some(ref node) = inner.nodes[idx] {
+                    if !node.entry.is_expired(now) {
+                        let ttl = node.entry.expires_at.map(|exp| exp.saturating_duration_since(now));
+                        f(&node.key, &node.entry.value, ttl);
+                    }
                 }
             }
         }

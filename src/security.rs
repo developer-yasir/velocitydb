@@ -12,12 +12,11 @@
 
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
 /// Permission category bitmasks for O(1) authorization checks.
@@ -42,6 +41,18 @@ pub struct AclUser {
     pub enabled: bool,
 }
 
+#[inline]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
 impl AclUser {
     /// Creates a passwordless user with specific permissions.
     pub fn new_nopass(username: &str, permissions: u64) -> Self {
@@ -63,12 +74,12 @@ impl AclUser {
         }
     }
 
-    /// Verifies the provided password against this user's credentials in O(1) time.
+    /// Verifies the provided password against this user's credentials in constant time.
     #[inline]
     pub fn verify_password(&self, pass: &[u8]) -> bool {
         match &self.password {
             None => true,
-            Some(stored) => stored.as_bytes() == pass,
+            Some(stored) => constant_time_eq(stored.as_bytes(), pass),
         }
     }
 }
@@ -116,11 +127,11 @@ impl ConnectionAcl {
     }
 }
 
-/// Thread-local ACL manager storing users and role configurations.
+/// Thread-safe ACL manager shared across all CPU shards and the Studio management plane.
 #[derive(Clone)]
 pub struct AclEngine {
-    users: Rc<RefCell<HashMap<String, AclUser>>>,
-    require_pass: Rc<RefCell<bool>>,
+    users: Arc<RwLock<HashMap<String, AclUser>>>,
+    require_pass: Arc<RwLock<bool>>,
 }
 
 impl Default for AclEngine {
@@ -130,58 +141,90 @@ impl Default for AclEngine {
 }
 
 impl AclEngine {
-    /// Creates a new `AclEngine` with pre-configured FinTech enterprise security roles.
+    /// Creates a clean `AclEngine` with no hardcoded passwords.
+    ///
+    /// Configures `default` password from `VELOCITY_REQUIRE_PASS` / `REQUIREPASS` if present,
+    /// and optional extra RBAC users from `VELOCITY_ACL_USERS` (`user:pass:read|write|admin`).
     pub fn new() -> Self {
         let mut users = HashMap::new();
+        let env_pass = std::env::var("VELOCITY_REQUIRE_PASS")
+            .ok()
+            .or_else(|| std::env::var("REQUIREPASS").ok())
+            .filter(|s| !s.is_empty());
 
-        // 1. Default user (open by default, restricted if requirepass set)
-        users.insert(
-            "default".to_string(),
-            AclUser::new_nopass("default", acl::ALL_PERMISSIONS),
-        );
+        let require_pass = env_pass.is_some();
+        match env_pass {
+            Some(pass) => {
+                users.insert(
+                    "default".to_string(),
+                    AclUser::new_with_password("default", &pass, acl::ALL_PERMISSIONS),
+                );
+            }
+            None => {
+                users.insert(
+                    "default".to_string(),
+                    AclUser::new_nopass("default", acl::ALL_PERMISSIONS),
+                );
+            }
+        }
 
-        // 2. FinTech Administrator (full control)
-        users.insert(
-            "fintech_admin".to_string(),
-            AclUser::new_with_password("fintech_admin", "FinTech#2026!Admin", acl::ALL_PERMISSIONS),
-        );
-
-        // 3. High-Frequency Trader (read, write, pubsub)
-        users.insert(
-            "fintech_trader".to_string(),
-            AclUser::new_with_password(
-                "fintech_trader",
-                "Trader#HighFreq99",
-                acl::CAT_READ | acl::CAT_WRITE | acl::CAT_PUBSUB | acl::CAT_CONNECTION,
-            ),
-        );
-
-        // 4. Compliance Auditor (strictly read-only)
-        users.insert(
-            "fintech_auditor".to_string(),
-            AclUser::new_with_password(
-                "fintech_auditor",
-                "Audit#ReadOnly2026",
-                acl::CAT_READ | acl::CAT_CONNECTION,
-            ),
-        );
+        if let Ok(acl_spec) = std::env::var("VELOCITY_ACL_USERS") {
+            for entry in acl_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let parts: Vec<&str> = entry.splitn(3, ':').collect();
+                if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+                    let role = parts.get(2).copied().unwrap_or("readwrite");
+                    let perms = match role.to_ascii_lowercase().as_str() {
+                        "admin" | "all" => acl::ALL_PERMISSIONS,
+                        "readonly" | "read" => acl::CAT_READ | acl::CAT_CONNECTION,
+                        _ => acl::CAT_READ | acl::CAT_WRITE | acl::CAT_PUBSUB | acl::CAT_CONNECTION,
+                    };
+                    users.insert(
+                        parts[0].to_string(),
+                        AclUser::new_with_password(parts[0], parts[1], perms),
+                    );
+                }
+            }
+        }
 
         Self {
-            users: Rc::new(RefCell::new(users)),
-            require_pass: Rc::new(RefCell::new(false)),
+            users: Arc::new(RwLock::new(users)),
+            require_pass: Arc::new(RwLock::new(require_pass)),
         }
+    }
+
+    /// Creates an `AclEngine` populated with role presets for unit tests.
+    #[cfg(test)]
+    pub fn with_test_roles() -> Self {
+        let engine = Self::new();
+        engine.set_user("fintech_admin", Some("TestAdmin#2026"), acl::ALL_PERMISSIONS);
+        engine.set_user(
+            "fintech_trader",
+            Some("TestTrader#99"),
+            acl::CAT_READ | acl::CAT_WRITE | acl::CAT_PUBSUB | acl::CAT_CONNECTION,
+        );
+        engine.set_user(
+            "fintech_auditor",
+            Some("TestAuditor#2026"),
+            acl::CAT_READ | acl::CAT_CONNECTION,
+        );
+        engine
+    }
+
+    /// Returns `true` if `requirepass` / authentication is enforced for new connections.
+    pub fn is_auth_required(&self) -> bool {
+        *self.require_pass.read().unwrap()
     }
 
     /// Configures global requirepass setting.
     pub fn set_require_pass(&self, password: Option<&str>) {
-        let mut inner = self.users.borrow_mut();
+        let mut inner = self.users.write().unwrap();
         if let Some(pass) = password {
-            *self.require_pass.borrow_mut() = true;
+            *self.require_pass.write().unwrap() = true;
             if let Some(default_user) = inner.get_mut("default") {
                 default_user.password = Some(pass.to_string());
             }
         } else {
-            *self.require_pass.borrow_mut() = false;
+            *self.require_pass.write().unwrap() = false;
             if let Some(default_user) = inner.get_mut("default") {
                 default_user.password = None;
             }
@@ -190,7 +233,7 @@ impl AclEngine {
 
     /// Generates initial connection state for a new client.
     pub fn new_connection_state(&self) -> ConnectionAcl {
-        if *self.require_pass.borrow() {
+        if *self.require_pass.read().unwrap() {
             ConnectionAcl::unauthenticated()
         } else {
             ConnectionAcl::default()
@@ -199,7 +242,7 @@ impl AclEngine {
 
     /// Authenticates a client with username and password.
     pub fn authenticate(&self, username: &str, password: &[u8]) -> Option<ConnectionAcl> {
-        let users = self.users.borrow();
+        let users = self.users.read().unwrap();
         if let Some(user) = users.get(username) {
             if user.enabled && user.verify_password(password) {
                 return Some(ConnectionAcl {
@@ -214,17 +257,17 @@ impl AclEngine {
 
     /// Lists all user names in the ACL registry.
     pub fn list_usernames(&self) -> Vec<String> {
-        self.users.borrow().keys().cloned().collect()
+        self.users.read().unwrap().keys().cloned().collect()
     }
 
-    /// Formats the `ACL LIST` response string.
+    /// Formats the `ACL LIST` response string without exposing plaintext passwords.
     pub fn format_acl_list(&self) -> Vec<u8> {
-        let users = self.users.borrow();
+        let users = self.users.read().unwrap();
         let mut lines = Vec::new();
         for user in users.values() {
             let status = if user.enabled { "on" } else { "off" };
             let pass = match &user.password {
-                Some(p) => format!(">{p}"),
+                Some(_) => "#protected".to_string(),
                 None => "nopass".to_string(),
             };
             let perms = if user.permissions == acl::ALL_PERMISSIONS {
@@ -237,7 +280,6 @@ impl AclEngine {
             lines.push(format!("user {} {} {} ~* {}", user.username, status, pass, perms));
         }
 
-        // Return as RESP array of bulk strings
         let mut out = Vec::new();
         out.extend_from_slice(b"*");
         out.extend_from_slice(lines.len().to_string().as_bytes());
@@ -254,7 +296,7 @@ impl AclEngine {
 
     /// Sets or updates a user in the ACL registry.
     pub fn set_user(&self, username: &str, password: Option<&str>, permissions: u64) {
-        let mut users = self.users.borrow_mut();
+        let mut users = self.users.write().unwrap();
         users.insert(
             username.to_string(),
             AclUser {
@@ -264,14 +306,17 @@ impl AclEngine {
                 enabled: true,
             },
         );
+        if username == "default" {
+            *self.require_pass.write().unwrap() = password.is_some();
+        }
     }
 
     /// Deletes a user from the ACL registry. Returns `true` if deleted.
     pub fn del_user(&self, username: &str) -> bool {
         if username == "default" {
-            return false; // Cannot delete default user
+            return false;
         }
-        self.users.borrow_mut().remove(username).is_some()
+        self.users.write().unwrap().remove(username).is_some()
     }
 }
 
@@ -484,7 +529,7 @@ impl<S: AsyncWriteExt + Unpin> AsyncWrite for AsyncTlsStream<S> {
 /// Unified stream wrapper supporting both high-throughput unencrypted TCP and native non-blocking TLS.
 pub enum StreamWrapper<S> {
     Plain(S),
-    Tls(AsyncTlsStream<S>),
+    Tls(Box<AsyncTlsStream<S>>),
 }
 
 impl<S: AsyncReadExt + AsyncWriteExt + Unpin> AsyncRead for StreamWrapper<S> {
@@ -525,6 +570,40 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> AsyncWrite for StreamWrapper<S> {
             Self::Tls(t) => Pin::new(t).poll_close(cx),
         }
     }
+}
+
+/// Loads a production `rustls::ServerConfig` from PEM certificate/key files (and optional CA for mTLS).
+pub fn load_tls_config_from_files(
+    cert_path: &str,
+    key_path: &str,
+    ca_path: Option<&str>,
+) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error>> {
+    use rustls::pki_types::pem::PemObject;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(format!("No certificates found in {cert_path}").into());
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)?;
+
+    let config = if let Some(ca) = ca_path {
+        let mut root_store = RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(ca)? {
+            root_store.add(cert?)?;
+        }
+        let verifier = WebPkiClientVerifier::builder(Arc::new(root_store)).build()?;
+        ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)?
+    } else {
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?
+    };
+
+    Ok(Arc::new(config))
 }
 
 /// Creates a test self-signed Rustls `ServerConfig` for non-blocking local TLS execution.
@@ -572,31 +651,28 @@ mod tests {
     fn test_acl_permission_bitmask_zero_allocation() {
         let admin_acl = ConnectionAcl {
             authenticated: true,
-            username: "fintech_admin".to_string(),
+            username: "admin".to_string(),
             permissions: acl::ALL_PERMISSIONS,
         };
 
         let readonly_acl = ConnectionAcl {
             authenticated: true,
-            username: "fintech_auditor".to_string(),
+            username: "auditor".to_string(),
             permissions: acl::CAT_READ | acl::CAT_CONNECTION,
         };
 
         let unauth_acl = ConnectionAcl::unauthenticated();
 
-        // Admin can read, write, admin
         assert!(admin_acl.check(acl::CAT_READ).is_ok());
         assert!(admin_acl.check(acl::CAT_WRITE).is_ok());
         assert!(admin_acl.check(acl::CAT_ADMIN).is_ok());
 
-        // Auditor can read, but CANNOT write
         assert!(readonly_acl.check(acl::CAT_READ).is_ok());
         assert_eq!(
             readonly_acl.check(acl::CAT_WRITE),
             Err(&b"-NOPERM this user has no permissions to run the command\r\n"[..])
         );
 
-        // Unauthenticated can only run connection commands (AUTH/PING)
         assert!(unauth_acl.check(acl::CAT_CONNECTION).is_ok());
         assert_eq!(
             unauth_acl.check(acl::CAT_READ),
@@ -610,24 +686,20 @@ mod tests {
 
     #[test]
     fn test_acl_engine_authentication() {
-        let engine = AclEngine::new();
+        let engine = AclEngine::with_test_roles();
 
-        // Test FinTech admin auth
-        let admin = engine.authenticate("fintech_admin", b"FinTech#2026!Admin");
+        let admin = engine.authenticate("fintech_admin", b"TestAdmin#2026");
         assert!(admin.is_some());
         assert_eq!(admin.unwrap().permissions, acl::ALL_PERMISSIONS);
 
-        // Test invalid password
         let bad = engine.authenticate("fintech_admin", b"wrong_pass");
         assert!(bad.is_none());
 
-        // Test trader auth
-        let trader = engine.authenticate("fintech_trader", b"Trader#HighFreq99").unwrap();
+        let trader = engine.authenticate("fintech_trader", b"TestTrader#99").unwrap();
         assert!(trader.check(acl::CAT_WRITE).is_ok());
         assert!(trader.check(acl::CAT_ADMIN).is_err());
 
-        // Test auditor auth
-        let auditor = engine.authenticate("fintech_auditor", b"Audit#ReadOnly2026").unwrap();
+        let auditor = engine.authenticate("fintech_auditor", b"TestAuditor#2026").unwrap();
         assert!(auditor.check(acl::CAT_READ).is_ok());
         assert!(auditor.check(acl::CAT_WRITE).is_err());
     }
@@ -643,6 +715,6 @@ mod tests {
         let list_bytes = engine.format_acl_list();
         let list_str = String::from_utf8_lossy(&list_bytes);
         assert!(list_str.contains("user robot"));
-        assert!(list_str.contains("user fintech_admin"));
+        assert!(!list_str.contains("secret")); // Must NOT leak plaintext passwords
     }
 }

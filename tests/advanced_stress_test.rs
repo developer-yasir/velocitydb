@@ -194,7 +194,7 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
                     let mut pipeline = parser::parse_pipeline(&req_buf);
                     let mut executed_in_batch = 0;
 
-                    while let Some(res) = pipeline.next() {
+                    for res in pipeline.by_ref() {
                         match res {
                             Ok(frame) => {
                                 if let Err(e) = network::execute_command_with_aof(
@@ -254,7 +254,7 @@ fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
 
                 // Verify subscriber received the broadcasted messages
                 let mut delivered_here = 0;
-                while let Some(_) = sub_rx.try_recv() {
+                while sub_rx.try_recv().is_some() {
                     delivered_here += 1;
                 }
                 pubsub_ref.fetch_add(delivered_here, Ordering::Relaxed);

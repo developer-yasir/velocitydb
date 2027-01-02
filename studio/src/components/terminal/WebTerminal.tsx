@@ -252,21 +252,73 @@ export function WebTerminal() {
         break;
       }
 
-      case "TTL": {
-        const key = cleanTokens[1];
-        const entry = storeRef.current.get(key);
-        let ttlVal = -2; // does not exist
-        if (entry) {
-          ttlVal = entry.ttl !== null ? entry.ttl : -1; // -1 = persist
+      case "TTL":
+      case "CLUSTER":
+      case "INFO": {
+        const execCmd = cleanTokens
+          .map((t) => (/\s/.test(t) ? JSON.stringify(t) : t))
+          .join(" ");
+        let handledOnline = false;
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/exec`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ command: execCmd }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const latency =
+              typeof data.latency_micros === "number"
+                ? `${data.latency_micros.toFixed(1)} µs`
+                : `${((performance.now() - startTime) * 1000).toFixed(1)} µs`;
+            if (data.error) {
+              responseLine = {
+                id: `res-${Date.now()}`,
+                type: "error",
+                content: String(data.error),
+                latency,
+                timestamp: timeStr,
+              };
+            } else {
+              responseLine = {
+                id: `res-${Date.now()}`,
+                type: String(data.output || "").startsWith("(integer)")
+                  ? "integer"
+                  : "response",
+                content: String(data.output ?? ""),
+                latency,
+                timestamp: timeStr,
+              };
+            }
+            handledOnline = true;
+          }
+        } catch {
+          // offline fallback below
         }
-        const latency = `${((performance.now() - startTime) * 1000).toFixed(1)} µs`;
-        responseLine = {
-          id: `res-${Date.now()}`,
-          type: "integer",
-          content: `(integer) ${ttlVal}`,
-          latency,
-          timestamp: timeStr,
-        };
+
+        if (!handledOnline) {
+          if (commandName === "TTL") {
+            const key = cleanTokens[1];
+            const entry = storeRef.current.get(key);
+            const ttlVal = entry ? (entry.ttl !== null ? entry.ttl : -1) : -2;
+            const latency = `${((performance.now() - startTime) * 1000).toFixed(1)} µs`;
+            responseLine = {
+              id: `res-${Date.now()}`,
+              type: "integer",
+              content: `(integer) ${ttlVal}`,
+              latency,
+              timestamp: timeStr,
+            };
+          } else {
+            responseLine = {
+              id: `res-${Date.now()}`,
+              type: "error",
+              content: `-ERR VelocityDB server offline (${API_BASE_URL})`,
+              latency: defaultLatency,
+              timestamp: timeStr,
+            };
+          }
+        }
         break;
       }
 
@@ -302,87 +354,74 @@ export function WebTerminal() {
         break;
       }
 
-      case "CLUSTER": {
-        const sub = cleanTokens[1]?.toUpperCase();
-        if (sub === "INFO") {
-          responseLine = {
-            id: `res-${Date.now()}`,
-            type: "response",
-            content: `cluster_state:ok\r\ncluster_slots_assigned:16384\r\ncluster_slots_ok:16384\r\ncluster_known_nodes:3\r\ncluster_size:3\r\ncluster_current_epoch:1\r\ncluster_my_epoch:1\r\ncluster_stats_messages_sent:149201\r\ncluster_stats_messages_received:149198`,
-            latency: defaultLatency,
-            timestamp: timeStr,
-          };
-        } else if (sub === "SLOTS") {
-          responseLine = {
-            id: `res-${Date.now()}`,
-            type: "array",
-            content: [
-              `1) 1) (integer) 0`,
-              `   2) (integer) 5461`,
-              `   3) 1) "127.0.0.1"`,
-              `      2) (integer) 6379`,
-              `2) 1) (integer) 5462`,
-              `   2) (integer) 10922`,
-              `   3) 1) "127.0.0.1"`,
-              `      2) (integer) 6380`,
-              `3) 1) (integer) 10923`,
-              `   2) (integer) 16383`,
-              `   3) 1) "127.0.0.1"`,
-              `      2) (integer) 6381`,
-            ],
-            latency: defaultLatency,
-            timestamp: timeStr,
-          };
-        } else if (sub === "NODES") {
-          responseLine = {
-            id: `res-${Date.now()}`,
-            type: "response",
-            content: `07c37dfeb2352134135 127.0.0.1:6379@16379 myself,master - 0 1731057400000 1 connected 0-5461\r\n6750d1c05873e3518a9 127.0.0.1:6380@16380 master - 0 1731057400000 2 connected 5462-10922\r\n39a489110a26e84992b 127.0.0.1:6381@16381 master - 0 1731057400000 3 connected 10923-16383`,
-            latency: defaultLatency,
-            timestamp: timeStr,
-          };
-        } else {
-          responseLine = {
-            id: `res-${Date.now()}`,
-            type: "error",
-            content: `-ERR unknown cluster subcommand '${cleanTokens[1]}'`,
-            latency: defaultLatency,
-            timestamp: timeStr,
-          };
-        }
-        break;
-      }
-
-      case "INFO": {
-        responseLine = {
-          id: `res-${Date.now()}`,
-          type: "response",
-          content: `# Server\r\nvelocitydb_version:1.0.0-enterprise\r\nos:Linux 6.8.0-45-generic x86_64\r\narch_bits:64\r\nmultiplexing_api:io_uring\r\nprocess_id:4819\r\ntcp_port:6379\r\nuptime_in_seconds:86400\r\n\r\n# Memory\r\nused_memory:2097152\r\nused_memory_human:2.00M\r\nmaxmemory:2097152\r\nmaxmemory_policy:allkeys-lru\r\nmem_allocator:mimalloc\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:2\r\nmaster_repl_offset:10485760`,
-          latency: defaultLatency,
-          timestamp: timeStr,
-        };
-        break;
-      }
-
       case "HELP": {
         responseLine = {
           id: `res-${Date.now()}`,
           type: "system",
-          content: `VelocityDB Commands Guide:\r\n- SET key value [EX sec]    : Set key with optional TTL\r\n- GET key                   : Get key value\r\n- DEL key                   : Delete key\r\n- TTL key                   : Check expiration remaining\r\n- KEYS pattern              : Find keys matching pattern\r\n- PING [msg]                : Probe connection latency\r\n- CLUSTER INFO              : Show cluster topology state\r\n- CLUSTER SLOTS             : Show 16384 slot allocation\r\n- CLUSTER NODES             : List all nodes in gossip bus\r\n- INFO                      : Display engine memory & replication stats\r\n- CLEAR                     : Clear the terminal console`,
+          content: `VelocityDB Commands Guide:\r\n- SET key value [EX sec]    : Set key with optional TTL\r\n- GET key                   : Get key value\r\n- DEL key                   : Delete key\r\n- INCR / DECR key           : Atomic integer counters\r\n- HSET / HGETALL key ...    : Hash field operations\r\n- LPUSH / LRANGE key ...    : List queue operations\r\n- ZADD / ZRANGE key ...     : Sorted Set leaderboard\r\n- TTL key / EXPIRE key sec  : Expiration management\r\n- KEYS / SCAN               : Inspect keyspace\r\n- PING [msg]                : Probe connection latency\r\n- CLUSTER INFO / SLOTS      : Show cluster topology state\r\n- INFO / CONFIG GET *       : Live server stats & config\r\n- CLEAR                     : Clear the terminal console`,
           latency: defaultLatency,
           timestamp: timeStr,
         };
         break;
       }
 
-      default:
-        responseLine = {
-          id: `res-${Date.now()}`,
-          type: "error",
-          content: `-ERR unknown command '${commandName}'`,
-          latency: defaultLatency,
-          timestamp: timeStr,
-        };
+      default: {
+        const execCmd = cleanTokens
+          .map((t) => (/\s/.test(t) ? JSON.stringify(t) : t))
+          .join(" ");
+        try {
+          const res = await fetch(`${API_BASE_URL}/api/exec`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ command: execCmd }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const latency =
+              typeof data.latency_micros === "number"
+                ? `${data.latency_micros.toFixed(1)} µs`
+                : `${((performance.now() - startTime) * 1000).toFixed(1)} µs`;
+            if (data.error) {
+              responseLine = {
+                id: `res-${Date.now()}`,
+                type: "error",
+                content: String(data.error),
+                latency,
+                timestamp: timeStr,
+              };
+            } else {
+              const outStr = String(data.output ?? "");
+              responseLine = {
+                id: `res-${Date.now()}`,
+                type: outStr.startsWith("(integer)")
+                  ? "integer"
+                  : outStr === "(nil)"
+                  ? "null"
+                  : "response",
+                content: outStr,
+                latency,
+                timestamp: timeStr,
+              };
+            }
+          } else {
+            responseLine = {
+              id: `res-${Date.now()}`,
+              type: "error",
+              content: `-ERR server returned HTTP ${res.status} for '${commandName}'`,
+              latency: defaultLatency,
+              timestamp: timeStr,
+            };
+          }
+        } catch {
+          responseLine = {
+            id: `res-${Date.now()}`,
+            type: "error",
+            content: `-ERR unknown command or server offline: '${commandName}'`,
+            latency: defaultLatency,
+            timestamp: timeStr,
+          };
+        }
+      }
     }
 
     setLines((prev) => [...prev, responseLine]);

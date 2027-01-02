@@ -1,41 +1,39 @@
-# ==============================================================================
-# Multi-Stage Dockerfile for VelocityDB
-# Powered by Linux io_uring and Thread-per-Core architecture
-# ==============================================================================
-
-# Build Stage
-FROM rust:bookworm AS builder
+# Stage 1: Build optimized release binary
+FROM rust:1.85-bookworm AS builder
 
 WORKDIR /usr/src/velocitydb
 
-# Copy manifest and dependencies
 COPY Cargo.toml Cargo.lock ./
-
-# Copy source code and tests
 COPY src ./src
 COPY tests ./tests
 
-# Build optimized production binary
-RUN cargo build --release --bin velocitydb
+RUN cargo build --release --bin velocitydb && \
+    strip /usr/src/velocitydb/target/release/velocitydb
 
-# Strip debug symbols to reduce binary size
-RUN strip /usr/src/velocitydb/target/release/velocitydb
-
-# Runtime Stage
+# Stage 2: Minimal runtime image
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /opt/velocitydb/data && \
+    chmod 0777 /opt/velocitydb/data
 
-WORKDIR /opt/velocitydb
+COPY --from=builder /usr/src/velocitydb/target/release/velocitydb /usr/local/bin/velocitydb
 
-# Copy binary from builder
-COPY --from=builder /usr/src/velocitydb/target/release/velocitydb /opt/velocitydb/velocitydb
+WORKDIR /opt/velocitydb/data
+VOLUME ["/opt/velocitydb/data"]
 
-# Client Port (6379), Cluster Bus Port (16379), and Studio HTTP/WebSocket Port (8080)
-EXPOSE 6379 16379 8080
+ENV VELOCITY_BIND_ADDR="0.0.0.0:6379" \
+    STUDIO_BIND_ADDR="0.0.0.0:8080" \
+    VELOCITY_DATA_DIR="/opt/velocitydb/data" \
+    VELOCITY_APPENDONLY="yes" \
+    VELOCITY_AOF_FSYNC="everysec" \
+    VELOCITY_IO_ENGINE="epoll"
 
-ENTRYPOINT ["/opt/velocitydb/velocitydb"]
-CMD ["0.0.0.0:6379"]
+EXPOSE 6379 8080 16379
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -sf http://127.0.0.1:8080/api/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/velocitydb"]

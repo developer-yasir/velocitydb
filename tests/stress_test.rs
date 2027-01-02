@@ -161,7 +161,7 @@ fn test_ruthless_stress_10000_clients_p99_sla() {
                     let mut pipeline = parser::parse_pipeline(&req_buf);
                     let mut parsed_count = 0;
 
-                    while let Some(res) = pipeline.next() {
+                    for res in pipeline.by_ref() {
                         match res {
                             Ok(frame) => {
                                 if let Err(e) =

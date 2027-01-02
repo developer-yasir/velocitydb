@@ -1,7 +1,9 @@
 //! Integration tests for the embedded VelocityDB Studio HTTP & WebSocket Server (Axum + Tokio)
 
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
+use velocitydb::network::{ServerContext, ServerRuntimeConfig};
 use velocitydb::studio_api::{
     create_studio_router, KeyMetadataDto, StudioKeyStore, StudioState, TelemetryData,
 };
@@ -11,10 +13,7 @@ async fn test_studio_telemetry_defaults_and_mutation() {
     let telemetry = Arc::new(RwLock::new(TelemetryData::default()));
     let key_store = Arc::new(RwLock::new(StudioKeyStore::new_with_defaults()));
 
-    let state = StudioState {
-        telemetry: telemetry.clone(),
-        key_store: key_store.clone(),
-    };
+    let state = StudioState::new(telemetry.clone(), key_store.clone());
 
     // Verify initial telemetry
     {
@@ -107,15 +106,61 @@ async fn test_studio_key_store_crud_lifecycle() {
 }
 
 #[tokio::test]
-async fn test_studio_router_construction() {
+async fn test_studio_router_construction_and_live_exec() {
     let telemetry = Arc::new(RwLock::new(TelemetryData::default()));
     let key_store = Arc::new(RwLock::new(StudioKeyStore::new_with_defaults()));
+    let mut cfg = ServerRuntimeConfig::from_env("127.0.0.1:6399");
+    cfg.aof_enabled = false;
+    cfg.aof_sync_mode = velocitydb::aof::AofSyncMode::No;
+    let ctx = ServerContext::new(cfg).expect("build test server context");
 
-    let state = StudioState {
-        telemetry,
-        key_store,
-    };
+    let state = StudioState::with_engine(telemetry, key_store, ctx);
+    let app = create_studio_router(state);
 
-    // Verify router builds cleanly without panic
-    let _router = create_studio_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Check /api/health returns live client_port 6399
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.contains("200 OK"));
+    assert!(resp.contains("\"client_port\":6399"));
+
+    // 2. Execute SET via POST /api/exec
+    let body_set = r#"{"command":"SET studio_test_key hello_world"}"#;
+    let req_set = format!(
+        "POST /api/exec HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_set.len(),
+        body_set
+    );
+    let mut stream2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream2.write_all(req_set.as_bytes()).await.unwrap();
+    let mut resp2 = String::new();
+    stream2.read_to_string(&mut resp2).await.unwrap();
+    assert!(resp2.contains("200 OK"));
+    assert!(resp2.contains("\"output\":\"OK\""));
+
+    // 3. Execute GET via POST /api/exec
+    let body_get = r#"{"command":"GET studio_test_key"}"#;
+    let req_get = format!(
+        "POST /api/exec HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_get.len(),
+        body_get
+    );
+    let mut stream3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream3.write_all(req_get.as_bytes()).await.unwrap();
+    let mut resp3 = String::new();
+    stream3.read_to_string(&mut resp3).await.unwrap();
+    assert!(resp3.contains("200 OK"));
+    assert!(resp3.contains("hello_world"));
+
+    server.abort();
 }

@@ -573,6 +573,15 @@ fn append_node_line(
 // Lock-Free ThreadLocal Topology Cache
 // -----------------------------------------------------------------------------
 
+static CLUSTER_MODE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Fast lock-free check whether cluster mode is currently enabled.
+#[inline]
+pub fn is_cluster_enabled() -> bool {
+    CLUSTER_MODE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     static CLUSTER_TOPOLOGY: RefCell<Rc<ClusterTopology>> = RefCell::new(Rc::new(ClusterTopology::default()));
 }
@@ -584,6 +593,7 @@ pub fn get_topology() -> Rc<ClusterTopology> {
 
 /// Updates the thread-local cluster topology atomically within the local core.
 pub fn update_topology(new_topology: ClusterTopology) {
+    CLUSTER_MODE_ENABLED.store(new_topology.enabled, std::sync::atomic::Ordering::Relaxed);
     CLUSTER_TOPOLOGY.with(|cell| {
         *cell.borrow_mut() = Rc::new(new_topology);
     });
@@ -597,6 +607,7 @@ where
     CLUSTER_TOPOLOGY.with(|cell| {
         let mut top = (**cell.borrow()).clone();
         let res = f(&mut top);
+        CLUSTER_MODE_ENABLED.store(top.enabled, std::sync::atomic::Ordering::Relaxed);
         *cell.borrow_mut() = Rc::new(top);
         res
     })
@@ -604,6 +615,7 @@ where
 
 /// Toggles cluster mode on or off in the thread-local state.
 pub fn set_cluster_enabled(enabled: bool) {
+    CLUSTER_MODE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
     with_topology_mut(|top| {
         top.enabled = enabled;
     });
@@ -659,7 +671,7 @@ impl ClusterMsg {
 
         // sender_id: 40 bytes
         let mut id_bytes = [b'0'; 40];
-        let copy_len = self.sender_id.as_bytes().len().min(40);
+        let copy_len = self.sender_id.len().min(40);
         id_bytes[..copy_len].copy_from_slice(&self.sender_id.as_bytes()[..copy_len]);
         buf.extend_from_slice(&id_bytes);
 
@@ -668,7 +680,7 @@ impl ClusterMsg {
 
         // sender_ip: 46 bytes
         let mut ip_bytes = [0u8; 46];
-        let ip_copy_len = self.sender_ip.as_bytes().len().min(46);
+        let ip_copy_len = self.sender_ip.len().min(46);
         ip_bytes[..ip_copy_len].copy_from_slice(&self.sender_ip.as_bytes()[..ip_copy_len]);
         buf.extend_from_slice(&ip_bytes);
 
@@ -681,7 +693,7 @@ impl ClusterMsg {
         // Gossip entries
         for entry in &self.gossip {
             let mut gid_bytes = [b'0'; 40];
-            let glen = entry.node_id.as_bytes().len().min(40);
+            let glen = entry.node_id.len().min(40);
             gid_bytes[..glen].copy_from_slice(&entry.node_id.as_bytes()[..glen]);
             buf.extend_from_slice(&gid_bytes);
 
@@ -689,7 +701,7 @@ impl ClusterMsg {
             buf.extend_from_slice(&entry.pong_recv.to_be_bytes());
 
             let mut gip_bytes = [0u8; 46];
-            let giplen = entry.ip.as_bytes().len().min(46);
+            let giplen = entry.ip.len().min(46);
             gip_bytes[..giplen].copy_from_slice(&entry.ip.as_bytes()[..giplen]);
             buf.extend_from_slice(&gip_bytes);
 
