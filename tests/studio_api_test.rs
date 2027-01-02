@@ -164,3 +164,101 @@ async fn test_studio_router_construction_and_live_exec() {
 
     server.abort();
 }
+
+async fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    resp
+}
+
+async fn exec_studio(addr: std::net::SocketAddr, cmd: &str) -> String {
+    let body = format!("{{\"command\":{}}}", serde_json::to_string(cmd).unwrap());
+    let req = format!(
+        "POST /api/exec HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    send_http(addr, &req).await
+}
+
+#[tokio::test]
+async fn test_studio_metrics_readyz_and_v2_commands() {
+    let temp_dir = std::env::temp_dir().join(format!("veldis_v2_studio_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let telemetry = Arc::new(RwLock::new(TelemetryData::default()));
+    let key_store = Arc::new(RwLock::new(StudioKeyStore::new_with_defaults()));
+    let mut cfg = ServerRuntimeConfig::from_env("127.0.0.1:6499");
+    cfg.aof_enabled = true;
+    cfg.aof_sync_mode = veldis::aof::AofSyncMode::EverySec;
+    cfg.aof_path = temp_dir.join("test.aof").to_string_lossy().into_owned();
+    cfg.snapshot_path = temp_dir.join("test.vdb").to_string_lossy().into_owned();
+
+    let ctx = ServerContext::new(cfg.clone()).expect("build test server context");
+    let state = StudioState::with_engine(telemetry, key_store, ctx);
+    let app = create_studio_router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Check /readyz
+    let ready_resp = send_http(
+        addr,
+        "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(ready_resp.contains("200 OK"), "readyz failed: {ready_resp}");
+    assert!(ready_resp.ends_with("ready\n"), "unexpected readyz body: {ready_resp}");
+
+    // 2. Execute v2.0 Set, String, Hash, ZSet, Vector, Lua, and Snapshot commands via /api/exec
+    assert!(exec_studio(addr, "SADD v2:tags rust fast vector").await.contains("3"));
+    assert!(exec_studio(addr, "SISMEMBER v2:tags rust").await.contains("1"));
+    assert!(exec_studio(addr, "SCARD v2:tags").await.contains("3"));
+    assert!(exec_studio(addr, "APPEND v2:msg hello").await.contains("5"));
+    assert!(exec_studio(addr, "APPEND v2:msg _world").await.contains("11"));
+    assert!(exec_studio(addr, "STRLEN v2:msg").await.contains("11"));
+    assert!(exec_studio(addr, "GETDEL v2:msg").await.contains("hello_world"));
+    assert!(exec_studio(addr, "HSET v2:user score 10 name alice").await.contains("2"));
+    assert!(exec_studio(addr, "HINCRBY v2:user score 5").await.contains("15"));
+    assert!(exec_studio(addr, "ZADD v2:lb 100 p1 200 p2").await.contains("2"));
+    assert!(exec_studio(addr, "ZINCRBY v2:lb 50 p1").await.contains("150"));
+    assert!(exec_studio(addr, "ZRANK v2:lb p1").await.contains("0"));
+    assert!(exec_studio(addr, "VADD vec:docs doc1 [1.0,0.0,0.0]").await.contains("1"));
+    assert!(exec_studio(addr, "VSEARCH vec:docs 1 [0.95,0.05,0.0] WITHSCORES").await.contains("doc1"));
+    assert!(exec_studio(addr, "EVAL \"return redis.call('INCR', KEYS[1])\" 1 lua:cnt").await.contains("1"));
+    assert!(exec_studio(addr, "SAVE").await.contains("OK"));
+    assert!(exec_studio(addr, "BGREWRITEAOF").await.contains("Background append only file rewriting started"));
+
+    // Wait briefly for BGREWRITEAOF background thread
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // 3. Check Prometheus /metrics reflects live v2.0 metrics
+    let metrics_resp = send_http(
+        addr,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(metrics_resp.contains("200 OK"));
+    assert!(metrics_resp.contains("veldis_info{version=\"2.0.0\""));
+    assert!(metrics_resp.contains("veldis_vector_indexes_total 1"));
+    assert!(metrics_resp.contains("veldis_vectors_total 1"));
+    assert!(metrics_resp.contains("veldis_lua_scripts_cached 1"));
+    assert!(metrics_resp.contains("veldis_keys_total"));
+
+    server.abort();
+
+    // 4. Verify snapshot persistence across ServerContext reload
+    let mut cfg_reload = cfg.clone();
+    cfg_reload.aof_enabled = false;
+    let ctx_reload = ServerContext::new(cfg_reload).expect("reload from snapshot");
+    assert_eq!(ctx_reload.cache.scard(b"v2:tags").unwrap(), 3);
+    assert_eq!(ctx_reload.cache.get(b"lua:cnt").as_deref(), Some(b"1".as_slice()));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+

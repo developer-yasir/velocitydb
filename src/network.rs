@@ -1679,6 +1679,7 @@ pub struct ServerRuntimeConfig {
     pub bind_addr: String,
     pub studio_addr: String,
     pub aof_path: String,
+    pub snapshot_path: String,
     pub aof_enabled: bool,
     pub aof_sync_mode: crate::aof::AofSyncMode,
     pub io_engine: String,
@@ -1695,6 +1696,7 @@ impl std::fmt::Debug for ServerRuntimeConfig {
             .field("bind_addr", &self.bind_addr)
             .field("studio_addr", &self.studio_addr)
             .field("aof_path", &self.aof_path)
+            .field("snapshot_path", &self.snapshot_path)
             .field("aof_enabled", &self.aof_enabled)
             .field("aof_sync_mode", &self.aof_sync_mode)
             .field("io_engine", &self.io_engine)
@@ -1742,7 +1744,9 @@ impl ServerRuntimeConfig {
             .unwrap_or_else(|_| "0.0.0.0:8080".to_string());
         let data_dir = std::env::var("VELDIS_DATA_DIR").unwrap_or_else(|_| ".".to_string());
         let _ = std::fs::create_dir_all(&data_dir);
-        let aof_path = format!("{}/veldis.aof", data_dir.trim_end_matches('/'));
+        let dir_clean = data_dir.trim_end_matches('/');
+        let aof_path = format!("{dir_clean}/veldis.aof");
+        let snapshot_path = format!("{dir_clean}/veldis.vdb");
 
         let aof_enabled = std::env::var("VELDIS_APPENDONLY")
             .map(|v| {
@@ -1813,6 +1817,7 @@ impl ServerRuntimeConfig {
             bind_addr: bind_addr.to_string(),
             studio_addr,
             aof_path,
+            snapshot_path,
             aof_enabled,
             aof_sync_mode,
             io_engine,
@@ -1830,12 +1835,14 @@ impl ServerRuntimeConfig {
 #[derive(Debug, Default)]
 pub struct CachePaddedAtomicU64(pub std::sync::atomic::AtomicU64);
 
-/// Shared execution context passed across all Glommio cores and Studio HTTP plane.
+/// Shared execution context passed across all worker cores and Studio HTTP plane.
 #[derive(Clone)]
 pub struct ServerContext {
     pub cache: crate::db::SharedCache,
     pub aof: crate::aof::SharedAofEngine,
     pub acl: AclEngine,
+    pub vector_engine: crate::vector::SharedVectorEngine,
+    pub lua_registry: crate::lua_engine::SharedLuaRegistry,
     pub latency: Arc<LatencyHistogram>,
     pub core_ops: Arc<Vec<CachePaddedAtomicU64>>,
     pub config: ServerRuntimeConfig,
@@ -1851,6 +1858,18 @@ impl ServerContext {
             cache.set_max_memory(config.max_memory_bytes);
         }
         cache.set_eviction_policy(config.eviction_policy);
+
+        if std::path::Path::new(&config.snapshot_path).exists() {
+            match crate::snapshot::load_snapshot(&cache, &config.snapshot_path) {
+                Ok(n) if n > 0 => {
+                    println!("Loaded {n} keys from snapshot ({})", config.snapshot_path);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("Snapshot load warning ({}): {e}", config.snapshot_path);
+                }
+            }
+        }
 
         let aof = if config.aof_enabled && config.aof_sync_mode != crate::aof::AofSyncMode::No {
             let engine = crate::aof::SharedAofEngine::new(&config.aof_path, config.aof_sync_mode);
@@ -1900,6 +1919,8 @@ impl ServerContext {
             cache,
             aof,
             acl,
+            vector_engine: crate::vector::SharedVectorEngine::new(),
+            lua_registry: crate::lua_engine::SharedLuaRegistry::new(),
             latency: Arc::new(LatencyHistogram::new()),
             core_ops: Arc::new(core_ops),
             config,
@@ -2046,8 +2067,12 @@ pub fn execute_sync_shared(
         let all: Vec<&[u8]> = args.collect();
         // Support optional `HELLO [2|3] [AUTH user pass]`
         let mut i = 0usize;
+        let mut resp3 = false;
         if let Some(proto) = all.first() {
-            if *proto == b"3" || *proto == b"2" {
+            if *proto == b"3" {
+                resp3 = true;
+                i = 1;
+            } else if *proto == b"2" {
                 i = 1;
             }
         }
@@ -2075,20 +2100,32 @@ pub fn execute_sync_shared(
             out.extend_from_slice(b"-NOAUTH Authentication required.\r\n");
             return SyncExecOutcome::Continue;
         }
-        out.extend_from_slice(
-            b"*14\r\n$6\r\nserver\r\n$6\r\nveldis\r\n$7\r\nversion\r\n$5\r\n1.0.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
-        );
+        if resp3 {
+            out.extend_from_slice(
+                b"%7\r\n$6\r\nserver\r\n$6\r\nveldis\r\n$7\r\nversion\r\n$5\r\n2.0.0\r\n$5\r\nproto\r\n:3\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
+            );
+        } else {
+            out.extend_from_slice(
+                b"*14\r\n$6\r\nserver\r\n$6\r\nveldis\r\n$7\r\nversion\r\n$5\r\n2.0.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
+            );
+        }
         return SyncExecOutcome::Continue;
     }
 
     // Lock-free local ACL bitmask check (zero atomic/RwLock contention across cores)
     {
-        let cat = if cmd.eq_ignore_ascii_case(b"ACL") || cmd.eq_ignore_ascii_case(b"CONFIG") {
+        let cat = if cmd.eq_ignore_ascii_case(b"ACL")
+            || cmd.eq_ignore_ascii_case(b"CONFIG")
+            || cmd.eq_ignore_ascii_case(b"SAVE")
+            || cmd.eq_ignore_ascii_case(b"BGSAVE")
+            || cmd.eq_ignore_ascii_case(b"BGREWRITEAOF")
+        {
             acl::CAT_ADMIN
         } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
             acl::CAT_DANGEROUS | acl::CAT_WRITE
         } else if cmd.eq_ignore_ascii_case(b"GET")
             || cmd.eq_ignore_ascii_case(b"MGET")
+            || cmd.eq_ignore_ascii_case(b"STRLEN")
             || cmd.eq_ignore_ascii_case(b"EXISTS")
             || cmd.eq_ignore_ascii_case(b"TTL")
             || cmd.eq_ignore_ascii_case(b"PTTL")
@@ -2097,13 +2134,20 @@ pub fn execute_sync_shared(
             || cmd.eq_ignore_ascii_case(b"SCAN")
             || cmd.eq_ignore_ascii_case(b"DBSIZE")
             || cmd.eq_ignore_ascii_case(b"HGET")
+            || cmd.eq_ignore_ascii_case(b"HMGET")
+            || cmd.eq_ignore_ascii_case(b"HKEYS")
+            || cmd.eq_ignore_ascii_case(b"HVALS")
             || cmd.eq_ignore_ascii_case(b"HEXISTS")
             || cmd.eq_ignore_ascii_case(b"HLEN")
             || cmd.eq_ignore_ascii_case(b"HGETALL")
+            || cmd.eq_ignore_ascii_case(b"SMEMBERS")
+            || cmd.eq_ignore_ascii_case(b"SISMEMBER")
+            || cmd.eq_ignore_ascii_case(b"SCARD")
             || cmd.eq_ignore_ascii_case(b"LLEN")
             || cmd.eq_ignore_ascii_case(b"LRANGE")
             || cmd.eq_ignore_ascii_case(b"LINDEX")
             || cmd.eq_ignore_ascii_case(b"ZSCORE")
+            || cmd.eq_ignore_ascii_case(b"ZRANK")
             || cmd.eq_ignore_ascii_case(b"ZCARD")
             || cmd.eq_ignore_ascii_case(b"ZRANGE")
             || cmd.eq_ignore_ascii_case(b"ZREVRANGE")
@@ -2113,6 +2157,10 @@ pub fn execute_sync_shared(
             || cmd.eq_ignore_ascii_case(b"XLEN")
             || cmd.eq_ignore_ascii_case(b"XRANGE")
             || cmd.eq_ignore_ascii_case(b"XREAD")
+            || cmd.eq_ignore_ascii_case(b"MEMORY")
+            || cmd.eq_ignore_ascii_case(b"VSEARCH")
+            || cmd.eq_ignore_ascii_case(b"VLEN")
+            || cmd.eq_ignore_ascii_case(b"VINFO")
         {
             acl::CAT_READ
         } else if cmd.eq_ignore_ascii_case(b"PING")
@@ -2425,7 +2473,7 @@ pub fn execute_sync_shared(
             aof.append_set(chunk[0], chunk[1], None);
         }
         out.extend_from_slice(RESP_OK);
-    } else if cmd.eq_ignore_ascii_case(b"DEL") {
+    } else if cmd.eq_ignore_ascii_case(b"DEL") || cmd.eq_ignore_ascii_case(b"UNLINK") {
         let mut removed = 0i64;
         for key in args {
             if cache.del(key) {
@@ -2434,6 +2482,84 @@ pub fn execute_sync_shared(
             }
         }
         write_int_out(out, removed);
+    } else if cmd.eq_ignore_ascii_case(b"APPEND") {
+        let (Some(key), Some(val)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'append' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.append(key, val) {
+            Ok(len) => {
+                if aof.is_enabled() {
+                    aof.append_cmd(&[b"APPEND", key, val]);
+                }
+                write_int_out(out, len as i64);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"STRLEN") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'strlen' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.strlen(key) {
+            Ok(len) => write_int_out(out, len as i64),
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"GETDEL") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'getdel' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.getdel(key) {
+            Ok(Some(v)) => {
+                if aof.is_enabled() {
+                    aof.append_cmd(&[b"DEL", key]);
+                }
+                write_bulk_out(out, &v);
+            }
+            Ok(None) => out.extend_from_slice(RESP_NULL),
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"PERSIST") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'persist' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let ok = cache.persist(key);
+        if ok && aof.is_enabled() {
+            aof.append_cmd(&[b"PERSIST", key]);
+        }
+        write_int_out(out, i64::from(ok));
+    } else if cmd.eq_ignore_ascii_case(b"RENAME") {
+        let (Some(old_k), Some(new_k)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'rename' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.rename(old_k, new_k) {
+            Ok(()) => {
+                if aof.is_enabled() {
+                    aof.append_cmd(&[b"RENAME", old_k, new_k]);
+                }
+                out.extend_from_slice(RESP_OK);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
     } else if cmd.eq_ignore_ascii_case(b"EXISTS") {
         let mut found = 0i64;
         for key in args {
@@ -2680,6 +2806,176 @@ pub fn execute_sync_shared(
             write_bulk_out(out, &f);
             write_bulk_out(out, &v);
         }
+    } else if cmd.eq_ignore_ascii_case(b"HMGET") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hmget' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let fields: Vec<&[u8]> = args.collect();
+        if fields.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hmget' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let vals = cache.hmget(key, &fields);
+        out.push(b'*');
+        write_usize_out(out, vals.len());
+        out.extend_from_slice(b"\r\n");
+        for v_opt in vals {
+            match v_opt {
+                Some(v) => write_bulk_out(out, &v),
+                None => out.extend_from_slice(RESP_NULL),
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"HKEYS") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hkeys' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let keys = cache.hkeys(key);
+        out.push(b'*');
+        write_usize_out(out, keys.len());
+        out.extend_from_slice(b"\r\n");
+        for k in keys {
+            write_bulk_out(out, &k);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"HVALS") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hvals' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let vals = cache.hvals(key);
+        out.push(b'*');
+        write_usize_out(out, vals.len());
+        out.extend_from_slice(b"\r\n");
+        for v in vals {
+            write_bulk_out(out, &v);
+        }
+    } else if cmd.eq_ignore_ascii_case(b"HINCRBY") {
+        let (Some(key), Some(field), Some(delta)) =
+            (args.next(), args.next(), args.next().and_then(parse_i64_slice))
+        else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'hincrby' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.hincrby(key, field, delta) {
+            Ok(v) => {
+                if aof.is_enabled() {
+                    let mut buf = [0u8; 24];
+                    let n = write_i64_to_buf(delta, &mut buf);
+                    aof.append_cmd(&[b"HINCRBY", key, field, &buf[..n]]);
+                }
+                write_int_out(out, v);
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SADD") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'sadd' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let members: Vec<&[u8]> = args.collect();
+        if members.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'sadd' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let mut added = 0i64;
+        for m in members {
+            match cache.sadd(key, m) {
+                Ok(true) => {
+                    added += 1;
+                    if aof.is_enabled() {
+                        aof.append_cmd(&[b"SADD", key, m]);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    out.push(b'-');
+                    out.extend_from_slice(e.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                    return SyncExecOutcome::Continue;
+                }
+            }
+        }
+        write_int_out(out, added);
+    } else if cmd.eq_ignore_ascii_case(b"SREM") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'srem' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let members: Vec<&[u8]> = args.collect();
+        if members.is_empty() {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'srem' command\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let mut removed = 0i64;
+        for m in members {
+            match cache.srem(key, m) {
+                Ok(true) => {
+                    removed += 1;
+                    if aof.is_enabled() {
+                        aof.append_cmd(&[b"SREM", key, m]);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    out.push(b'-');
+                    out.extend_from_slice(e.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                    return SyncExecOutcome::Continue;
+                }
+            }
+        }
+        write_int_out(out, removed);
+    } else if cmd.eq_ignore_ascii_case(b"SMEMBERS") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'smembers' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.smembers(key) {
+            Ok(members) => {
+                out.push(b'*');
+                write_usize_out(out, members.len());
+                out.extend_from_slice(b"\r\n");
+                for m in members {
+                    write_bulk_out(out, &m);
+                }
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SISMEMBER") {
+        let (Some(key), Some(member)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'sismember' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.sismember(key, member) {
+            Ok(exists) => write_int_out(out, i64::from(exists)),
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SCARD") {
+        let Some(key) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'scard' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.scard(key) {
+            Ok(cnt) => write_int_out(out, cnt as i64),
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
     } else if cmd.eq_ignore_ascii_case(b"LPUSH") || cmd.eq_ignore_ascii_case(b"RPUSH") {
         let Some(key) = args.next() else {
             out.extend_from_slice(b"-ERR wrong number of arguments for push command\r\n");
@@ -2868,6 +3164,36 @@ pub fn execute_sync_shared(
             write_bulk_out(out, &m);
             if with_scores {
                 write_bulk_out(out, format_f64_score(s).as_bytes());
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ZRANK") {
+        let (Some(key), Some(member)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zrank' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.zrank(key, member) {
+            Some(r) => write_int_out(out, r as i64),
+            None => out.extend_from_slice(RESP_NULL),
+        }
+    } else if cmd.eq_ignore_ascii_case(b"ZINCRBY") {
+        let (Some(key), Some(delta), Some(member)) =
+            (args.next(), args.next().and_then(parse_f64_slice), args.next())
+        else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'zincrby' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cache.zincrby(key, delta, member) {
+            Ok(next) => {
+                if aof.is_enabled() {
+                    let ds = format_f64_score(delta);
+                    aof.append_cmd(&[b"ZINCRBY", key, ds.as_bytes(), member]);
+                }
+                write_bulk_out(out, format_f64_score(next).as_bytes());
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
             }
         }
     } else if cmd.eq_ignore_ascii_case(b"SETBIT") {
@@ -3071,6 +3397,34 @@ pub fn execute_sync_shared(
             for c in cats {
                 write_bulk_out(out, c.as_bytes());
             }
+        } else if sub.eq_ignore_ascii_case(b"SETUSER") {
+            let Some(username) = args.next().and_then(|u| std::str::from_utf8(u).ok()) else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'acl setuser'\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            let mut pass = None;
+            let mut perms = acl::CAT_READ | acl::CAT_CONNECTION;
+            for rule in args {
+                if rule.starts_with(b">") {
+                    pass = std::str::from_utf8(&rule[1..]).ok();
+                } else if rule.eq_ignore_ascii_case(b"+@all") {
+                    perms = acl::ALL_PERMISSIONS;
+                } else if rule.eq_ignore_ascii_case(b"+@write") {
+                    perms |= acl::CAT_WRITE;
+                } else if rule.eq_ignore_ascii_case(b"+@read") {
+                    perms |= acl::CAT_READ;
+                } else if rule.eq_ignore_ascii_case(b"+@admin") {
+                    perms |= acl::CAT_ADMIN;
+                }
+            }
+            acl_engine.set_user(username, pass, perms);
+            out.extend_from_slice(RESP_OK);
+        } else if sub.eq_ignore_ascii_case(b"DELUSER") {
+            let Some(username) = args.next().and_then(|u| std::str::from_utf8(u).ok()) else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'acl deluser'\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            write_int_out(out, i64::from(acl_engine.del_user(username)));
         } else {
             out.extend_from_slice(b"-ERR unsupported ACL subcommand\r\n");
         }
@@ -3138,9 +3492,305 @@ pub fn execute_sync_shared(
     } else if cmd.eq_ignore_ascii_case(b"COMMAND") {
         let sub = args.next().unwrap_or(b"");
         if sub.eq_ignore_ascii_case(b"COUNT") {
-            write_int_out(out, 52);
+            write_int_out(out, 78);
         } else {
             out.extend_from_slice(b"*0\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"MEMORY") {
+        let sub = args.next().unwrap_or(b"");
+        if sub.eq_ignore_ascii_case(b"USAGE") {
+            let Some(key) = args.next() else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'memory|usage' command\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            match cache.key_memory_usage(key) {
+                Some(bytes) => write_int_out(out, bytes as i64),
+                None => out.extend_from_slice(RESP_NULL),
+            }
+        } else {
+            out.extend_from_slice(b"-ERR unknown MEMORY subcommand\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SAVE") {
+        let snap_path = ctx
+            .map(|c| c.config.snapshot_path.clone())
+            .unwrap_or_else(|| "veldis.vdb".to_string());
+        match crate::snapshot::save_snapshot(cache, &snap_path) {
+            Ok(_) => out.extend_from_slice(RESP_OK),
+            Err(e) => {
+                let err = format!("-ERR SAVE failed: {e}\r\n");
+                out.extend_from_slice(err.as_bytes());
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"BGSAVE") {
+        let c = cache.clone();
+        let snap_path = ctx
+            .map(|cctx| cctx.config.snapshot_path.clone())
+            .unwrap_or_else(|| "veldis.vdb".to_string());
+        let _ = std::thread::Builder::new()
+            .name("veldis-bgsave".to_string())
+            .spawn(move || {
+                if let Err(e) = crate::snapshot::save_snapshot(&c, &snap_path) {
+                    eprintln!("[BGSAVE] Snapshot error: {e}");
+                }
+            });
+        out.extend_from_slice(b"+Background saving started\r\n");
+    } else if cmd.eq_ignore_ascii_case(b"BGREWRITEAOF") {
+        if !aof.is_enabled() {
+            out.extend_from_slice(b"-ERR AOF is disabled (--appendonly no)\r\n");
+        } else {
+            let c = cache.clone();
+            let a = aof.clone();
+            let _ = std::thread::Builder::new()
+                .name("veldis-aof-rewrite".to_string())
+                .spawn(move || {
+                    if let Err(e) = a.rewrite_from_cache(&c) {
+                        eprintln!("[BGREWRITEAOF] Rewrite error: {e}");
+                    }
+                });
+            out.extend_from_slice(b"+Background append only file rewriting started\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"SCRIPT") {
+        let sub = args.next().unwrap_or(b"");
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR SCRIPT requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        if sub.eq_ignore_ascii_case(b"LOAD") {
+            let Some(src) = args.next().and_then(|s| std::str::from_utf8(s).ok()) else {
+                out.extend_from_slice(b"-ERR wrong number of arguments for 'script|load'\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            let sha = cctx.lua_registry.load(src);
+            write_bulk_out(out, sha.as_bytes());
+        } else if sub.eq_ignore_ascii_case(b"EXISTS") {
+            let shas: Vec<&str> = args.filter_map(|s| std::str::from_utf8(s).ok()).collect();
+            let flags = cctx.lua_registry.exists(&shas);
+            out.push(b'*');
+            write_usize_out(out, flags.len());
+            out.extend_from_slice(b"\r\n");
+            for exists in flags {
+                write_int_out(out, i64::from(exists));
+            }
+        } else if sub.eq_ignore_ascii_case(b"FLUSH") {
+            cctx.lua_registry.flush();
+            out.extend_from_slice(RESP_OK);
+        } else {
+            out.extend_from_slice(b"-ERR unknown SCRIPT subcommand\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"EVAL") || cmd.eq_ignore_ascii_case(b"EVALSHA") {
+        thread_local! {
+            static LUA_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        if LUA_DEPTH.with(|d| d.get()) > 0 {
+            out.extend_from_slice(b"-ERR Nested EVAL calls are not permitted\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR Lua scripting requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let is_sha = cmd.eq_ignore_ascii_case(b"EVALSHA");
+        let (Some(script_or_sha), Some(numkeys_raw)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for EVAL command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let Some(numkeys) = parse_u64_slice(numkeys_raw).map(|n| n as usize) else {
+            out.extend_from_slice(b"-ERR value is not an integer or out of range\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let rest: Vec<&[u8]> = args.collect();
+        if numkeys > rest.len() {
+            out.extend_from_slice(b"-ERR Number of keys can't be greater than number of args\r\n");
+            return SyncExecOutcome::Continue;
+        }
+        let keys_slice = &rest[..numkeys];
+        let argv_slice = &rest[numkeys..];
+        let script_src: String = if is_sha {
+            let sha = String::from_utf8_lossy(script_or_sha);
+            match cctx.lua_registry.get(&sha) {
+                Some(s) => s,
+                None => {
+                    out.extend_from_slice(b"-NOSCRIPT No matching script. Please use EVAL.\r\n");
+                    return SyncExecOutcome::Continue;
+                }
+            }
+        } else {
+            let Ok(src) = std::str::from_utf8(script_or_sha) else {
+                out.extend_from_slice(b"-ERR script must be valid UTF-8\r\n");
+                return SyncExecOutcome::Continue;
+            };
+            let _ = cctx.lua_registry.load(src);
+            src.to_string()
+        };
+
+        LUA_DEPTH.with(|d| d.set(d.get() + 1));
+        let eval_res = crate::lua_engine::eval_lua_script(
+            &script_src,
+            keys_slice,
+            argv_slice,
+            |call_args, call_out| {
+                let mut raw = Vec::with_capacity(64);
+                raw.push(b'*');
+                raw.extend_from_slice(call_args.len().to_string().as_bytes());
+                raw.extend_from_slice(b"\r\n");
+                for a in call_args {
+                    write_bulk_out(&mut raw, a);
+                }
+                if let Ok((frame, _)) = parser::parse(&raw) {
+                    let mut dummy_txn = TransactionState::default();
+                    let mut dummy_acl = conn_acl.clone();
+                    let _ = execute_sync_shared(
+                        &frame,
+                        cache,
+                        aof,
+                        acl_engine,
+                        &mut dummy_acl,
+                        &mut dummy_txn,
+                        Some(cctx),
+                        call_out,
+                    );
+                }
+            },
+            out,
+        );
+        LUA_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if let Err(err_msg) = eval_res {
+            out.push(b'-');
+            out.extend_from_slice(err_msg.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    } else if cmd.eq_ignore_ascii_case(b"VADD") {
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let (Some(idx), Some(doc_id), Some(vec_raw)) = (args.next(), args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR usage: VADD <index> <doc_id> <v1,v2,...> [META <json>] [METRIC cosine|l2|ip]\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let vec = match crate::vector::SharedVectorEngine::parse_vector(vec_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+                return SyncExecOutcome::Continue;
+            }
+        };
+        let mut meta: Option<Vec<u8>> = None;
+        let mut metric = crate::vector::VectorMetric::Cosine;
+        while let Some(opt) = args.next() {
+            if opt.eq_ignore_ascii_case(b"META") {
+                if let Some(m) = args.next() {
+                    meta = Some(m.to_vec());
+                }
+            } else if opt.eq_ignore_ascii_case(b"METRIC") {
+                if let Some(m) = args.next().and_then(crate::vector::VectorMetric::parse) {
+                    metric = m;
+                }
+            }
+        }
+        match cctx.vector_engine.add(idx, doc_id, vec, metric, meta) {
+            Ok(added) => write_int_out(out, i64::from(added)),
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"VSEARCH") {
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let (Some(idx), Some(k), Some(q_raw)) =
+            (args.next(), args.next().and_then(parse_u64_slice), args.next())
+        else {
+            out.extend_from_slice(b"-ERR usage: VSEARCH <index> <k> <v1,v2,...> [WITHSCORES] [WITHMETA]\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let query = match crate::vector::SharedVectorEngine::parse_vector(q_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+                return SyncExecOutcome::Continue;
+            }
+        };
+        let mut with_scores = false;
+        let mut with_meta = false;
+        for opt in args {
+            if opt.eq_ignore_ascii_case(b"WITHSCORES") {
+                with_scores = true;
+            } else if opt.eq_ignore_ascii_case(b"WITHMETA") {
+                with_meta = true;
+            }
+        }
+        match cctx.vector_engine.search(idx, k as usize, &query) {
+            Ok(hits) => {
+                let stride = 1 + usize::from(with_scores) + usize::from(with_meta);
+                out.push(b'*');
+                write_usize_out(out, hits.len() * stride);
+                out.extend_from_slice(b"\r\n");
+                for (doc_id, score, meta) in hits {
+                    write_bulk_out(out, &doc_id);
+                    if with_scores {
+                        write_bulk_out(out, format!("{score:.6}").as_bytes());
+                    }
+                    if with_meta {
+                        match meta {
+                            Some(m) => write_bulk_out(out, &m),
+                            None => out.extend_from_slice(RESP_NULL),
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                out.push(b'-');
+                out.extend_from_slice(e.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    } else if cmd.eq_ignore_ascii_case(b"VDEL") {
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let (Some(idx), Some(doc_id)) = (args.next(), args.next()) else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'vdel' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, i64::from(cctx.vector_engine.del(idx, doc_id)));
+    } else if cmd.eq_ignore_ascii_case(b"VLEN") {
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let Some(idx) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'vlen' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        write_int_out(out, cctx.vector_engine.len(idx) as i64);
+    } else if cmd.eq_ignore_ascii_case(b"VINFO") {
+        let Some(cctx) = ctx else {
+            out.extend_from_slice(b"-ERR Vector engine requires ServerContext\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        let Some(idx) = args.next() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'vinfo' command\r\n");
+            return SyncExecOutcome::Continue;
+        };
+        match cctx.vector_engine.info(idx) {
+            Some((cnt, dim, metric)) => {
+                out.extend_from_slice(b"*6\r\n$5\r\ncount\r\n");
+                write_int_out(out, cnt as i64);
+                out.extend_from_slice(b"$3\r\ndim\r\n");
+                write_int_out(out, dim as i64);
+                out.extend_from_slice(b"$6\r\nmetric\r\n");
+                write_bulk_out(out, metric.as_bytes());
+            }
+            None => out.extend_from_slice(RESP_NULL),
         }
     } else if cmd.eq_ignore_ascii_case(b"CONFIG") {
         let sub = args.next().unwrap_or(b"");
@@ -3205,12 +3855,17 @@ pub fn execute_sync_shared(
         let max_mem = cache.max_memory();
         let keys = cache.len();
         let evictions = cache.evictions_count();
+        let expired = cache.expired_count();
         let uptime = ctx.map(|c| c.start_time.elapsed().as_secs()).unwrap_or(0);
         let port = ctx.map(|c| c.client_port).unwrap_or(DEFAULT_PORT);
+        let io_api = ctx.map(|c| c.config.io_engine.as_str()).unwrap_or("epoll");
+        let lua_scripts = ctx.map(|c| c.lua_registry.count()).unwrap_or(0);
+        let vector_indexes = ctx.map(|c| c.vector_engine.index_count()).unwrap_or(0);
+        let total_vectors = ctx.map(|c| c.vector_engine.total_vectors()).unwrap_or(0);
         let aof_enabled = u8::from(aof.is_enabled());
         let aof_size = aof.total_bytes_written();
         let info = format!(
-            "# Server\r\nveldis_version:1.0.0\r\nmultiplexing_api:io_uring\r\nprocess_id:{}\r\ntcp_port:{port}\r\nuptime_in_seconds:{uptime}\r\n\r\n# Clients\r\nconnected_clients:{active_conns}\r\n\r\n# Memory\r\nused_memory:{used_mem}\r\nmaxmemory:{max_mem}\r\nmem_allocator:mimalloc\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_current_size:{aof_size}\r\n\r\n# Stats\r\ntotal_commands_processed:{total_ops}\r\nevicted_keys:{evictions}\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n",
+            "# Server\r\nveldis_version:2.0.0\r\nmultiplexing_api:{io_api}\r\nprocess_id:{}\r\ntcp_port:{port}\r\nuptime_in_seconds:{uptime}\r\n\r\n# Clients\r\nconnected_clients:{active_conns}\r\n\r\n# Memory\r\nused_memory:{used_mem}\r\nmaxmemory:{max_mem}\r\nmem_allocator:mimalloc\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_current_size:{aof_size}\r\n\r\n# Stats\r\ntotal_commands_processed:{total_ops}\r\nevicted_keys:{evictions}\r\nexpired_keys:{expired}\r\n\r\n# Scripting & Vector\r\nlua_scripts:{lua_scripts}\r\nvector_indexes:{vector_indexes}\r\ntotal_vectors:{total_vectors}\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n",
             std::process::id(),
         );
         write_bulk_out(out, info.as_bytes());
@@ -4781,7 +5436,6 @@ mod linux {
             .build()?;
 
         rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind(&ctx.config.bind_addr).await?;
             let pubsub = SharedPubSubHub::default();
 
             let ttl_cache = ctx.cache.clone();
@@ -4793,24 +5447,78 @@ mod linux {
                 }
             });
 
-            let mut next_client_id: u64 = 1;
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let cid = next_client_id;
-                        next_client_id = next_client_id.wrapping_add(1);
-                        let cctx = ctx.clone();
-                        let cps = pubsub.clone();
-                        tokio::spawn(async move {
-                            let _ = handle_tokio_connection(stream, cctx, cps, cid).await;
-                        });
+            // Use per-worker SO_REUSEPORT acceptors on non-ephemeral ports for multi-core scaling
+            let mut listeners: Vec<tokio::net::TcpListener> = Vec::new();
+            if let Ok(sock_addr) = ctx.config.bind_addr.parse::<std::net::SocketAddr>() {
+                if sock_addr.port() != 0 && nr_cpus > 1 {
+                    let mut all_ok = true;
+                    for _ in 0..nr_cpus {
+                        let domain = if sock_addr.is_ipv4() {
+                            socket2::Domain::IPV4
+                        } else {
+                            socket2::Domain::IPV6
+                        };
+                        if let Ok(sock) = socket2::Socket::new(
+                            domain,
+                            socket2::Type::STREAM,
+                            Some(socket2::Protocol::TCP),
+                        ) {
+                            let _ = sock.set_reuse_address(true);
+                            let _ = sock.set_reuse_port(true);
+                            let _ = sock.set_nodelay(true);
+                            if sock.set_nonblocking(true).is_ok()
+                                && sock.bind(&sock_addr.into()).is_ok()
+                                && sock.listen(4096).is_ok()
+                            {
+                                let std_listener: std::net::TcpListener = sock.into();
+                                if let Ok(tl) = tokio::net::TcpListener::from_std(std_listener) {
+                                    listeners.push(tl);
+                                    continue;
+                                }
+                            }
+                        }
+                        all_ok = false;
+                        break;
                     }
-                    Err(e) => {
-                        eprintln!("Accept error: {e}");
-                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    if !all_ok {
+                        listeners.clear();
                     }
                 }
             }
+
+            if listeners.is_empty() {
+                listeners.push(tokio::net::TcpListener::bind(&ctx.config.bind_addr).await?);
+            }
+
+            let next_client_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let mut handles = Vec::with_capacity(listeners.len());
+            for listener in listeners {
+                let l_ctx = ctx.clone();
+                let l_ps = pubsub.clone();
+                let l_cid = next_client_id.clone();
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        match listener.accept().await {
+                            Ok((stream, _)) => {
+                                let cid = l_cid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let cctx = l_ctx.clone();
+                                let cps = l_ps.clone();
+                                tokio::spawn(async move {
+                                    let _ = handle_tokio_connection(stream, cctx, cps, cid).await;
+                                });
+                            }
+                            Err(e) => {
+                                eprintln!("Accept error: {e}");
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+            Ok(())
         })
     }
 
@@ -5771,4 +6479,97 @@ mod tests {
             crate::cluster::set_cluster_enabled(false);
         });
     }
+
+    #[test]
+    fn test_v2_resp_commands_lua_vector_acl_and_hello3() {
+        let mut cfg = ServerRuntimeConfig::from_env("127.0.0.1:0");
+        cfg.aof_enabled = false;
+        cfg.aof_sync_mode = aof::AofSyncMode::No;
+        let ctx = ServerContext::new(cfg).expect("server context");
+        let mut conn_acl = ConnectionAcl::default();
+        let mut txn = TransactionState::new();
+
+        let run = |cmd: &str, conn_acl: &mut ConnectionAcl, txn: &mut TransactionState| -> String {
+            let wire = format!("{cmd}\r\n");
+            let (frame, _) = parser::parse(wire.as_bytes()).expect("parse cmd");
+            let mut out = Vec::new();
+            execute_sync_shared(
+                &frame,
+                &ctx.cache,
+                &ctx.aof,
+                &ctx.acl,
+                conn_acl,
+                txn,
+                Some(&ctx),
+                &mut out,
+            );
+            String::from_utf8_lossy(&out).into_owned()
+        };
+
+        // 1. HELLO 3 -> RESP3 %7 map including version 2.0.0
+        let h3 = run("HELLO 3", &mut conn_acl, &mut txn);
+        assert!(h3.starts_with("%7\r\n"), "HELLO 3 unexpected: {h3}");
+        assert!(h3.contains("veldis"));
+        assert!(h3.contains("2.0.0"));
+
+        // 2. Extended Strings + Keyspace: SET EX -> PERSIST -> RENAME -> UNLINK
+        assert_eq!(run("SET k_old hello EX 60", &mut conn_acl, &mut txn), "+OK\r\n");
+        assert_eq!(run("PERSIST k_old", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(run("TTL k_old", &mut conn_acl, &mut txn), ":-1\r\n");
+        assert_eq!(run("RENAME k_old k_new", &mut conn_acl, &mut txn), "+OK\r\n");
+        assert_eq!(run("GET k_new", &mut conn_acl, &mut txn), "$5\r\nhello\r\n");
+        let mem = run("MEMORY USAGE k_new", &mut conn_acl, &mut txn);
+        assert!(mem.starts_with(':'), "MEMORY USAGE should return integer: {mem}");
+        assert_eq!(run("UNLINK k_new", &mut conn_acl, &mut txn), ":1\r\n");
+
+        // 3. Sets: SADD / SMEMBERS / SISMEMBER / SREM / SCARD
+        assert_eq!(run("SADD myset alpha beta gamma", &mut conn_acl, &mut txn), ":3\r\n");
+        assert_eq!(run("SISMEMBER myset beta", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(run("SREM myset beta", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(run("SCARD myset", &mut conn_acl, &mut txn), ":2\r\n");
+        let members = run("SMEMBERS myset", &mut conn_acl, &mut txn);
+        assert!(members.contains("alpha") && members.contains("gamma"));
+
+        // 4. Hashes: HMGET / HKEYS / HVALS / HINCRBY
+        assert_eq!(run("HSET myhash a 1 b 2", &mut conn_acl, &mut txn), ":2\r\n");
+        let hmget = run("HMGET myhash a missing b", &mut conn_acl, &mut txn);
+        assert!(hmget.starts_with("*3\r\n") && hmget.contains("$-1\r\n"));
+        assert!(run("HKEYS myhash", &mut conn_acl, &mut txn).contains("a"));
+        assert!(run("HVALS myhash", &mut conn_acl, &mut txn).contains("2"));
+        assert_eq!(run("HINCRBY myhash a 9", &mut conn_acl, &mut txn), ":10\r\n");
+
+        // 5. Dynamic ACL: ACL SETUSER -> AUTH -> ACL DELUSER
+        assert_eq!(run("ACL SETUSER svc >secret +GET +PING", &mut conn_acl, &mut txn), "+OK\r\n");
+        let mut svc_acl = ConnectionAcl::default();
+        assert_eq!(run("AUTH svc secret", &mut svc_acl, &mut txn), "+OK\r\n");
+        assert_eq!(run("PING", &mut svc_acl, &mut txn), "+PONG\r\n");
+        assert!(run("SET forbidden x", &mut svc_acl, &mut txn).starts_with("-NOPERM"));
+        assert_eq!(run("ACL DELUSER svc", &mut conn_acl, &mut txn), ":1\r\n");
+
+        // 6. Embedded Lua 5.4 SCRIPT LOAD / SCRIPT EXISTS / EVALSHA / SCRIPT FLUSH
+        let script = b"return redis.call('SET', KEYS[1], ARGV[1])";
+        let load_wire = format!("*3\r\n$6\r\nSCRIPT\r\n$4\r\nLOAD\r\n${}\r\n{}\r\n", script.len(), std::str::from_utf8(script).unwrap());
+        let (f_load, _) = parser::parse(load_wire.as_bytes()).unwrap();
+        let mut out_load = Vec::new();
+        execute_sync_shared(&f_load, &ctx.cache, &ctx.aof, &ctx.acl, &mut conn_acl, &mut txn, Some(&ctx), &mut out_load);
+        let load_resp = String::from_utf8_lossy(&out_load);
+        let sha = load_resp.lines().nth(1).expect("sha1 bulk string").to_string();
+        assert_eq!(sha.len(), 40);
+        assert_eq!(run(&format!("SCRIPT EXISTS {sha} deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"), &mut conn_acl, &mut txn), "*2\r\n:1\r\n:0\r\n");
+        assert_eq!(run(&format!("EVALSHA {sha} 1 lua_key lua_val"), &mut conn_acl, &mut txn), "+OK\r\n");
+        assert_eq!(run("GET lua_key", &mut conn_acl, &mut txn), "$7\r\nlua_val\r\n");
+        assert_eq!(run("SCRIPT FLUSH", &mut conn_acl, &mut txn), "+OK\r\n");
+
+        // 7. HNSW Vector engine: VADD / VSEARCH / VLEN / VINFO / VDEL
+        assert_eq!(run("VADD embeddings doc_a [1.0,0.0,0.0]", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(run("VADD embeddings doc_b [0.0,1.0,0.0]", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(run("VLEN embeddings", &mut conn_acl, &mut txn), ":2\r\n");
+        let vinfo = run("VINFO embeddings", &mut conn_acl, &mut txn);
+        assert!(vinfo.contains("dim") && vinfo.contains("cosine"), "VINFO: {vinfo}");
+        let vsearch = run("VSEARCH embeddings 1 [0.99,0.01,0.0] WITHSCORES", &mut conn_acl, &mut txn);
+        assert!(vsearch.contains("doc_a"), "VSEARCH: {vsearch}");
+        assert_eq!(run("VDEL embeddings doc_b", &mut conn_acl, &mut txn), ":1\r\n");
+        assert_eq!(run("VLEN embeddings", &mut conn_acl, &mut txn), ":1\r\n");
+    }
 }
+

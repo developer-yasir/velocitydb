@@ -1,14 +1,14 @@
 [package]
 name = "veldis"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["Yasir Saleem <engyasirkhan383@gmail.com>"]
-description = "High-performance multi-core Redis-compatible in-memory database in Rust (epoll & io_uring)"
+description = "High-performance multi-core Redis-compatible in-memory database in Rust (epoll, io_uring, Lua 5.4, HNSW Vector Search)"
 license = "Apache-2.0"
 repository = "https://github.com/developer-yasir/veldis"
 homepage = "https://developer-yasir.github.io/veldis/"
 readme = "README.md"
-keywords = ["database", "redis", "io-uring", "glommio", "in-memory"]
+keywords = ["database", "redis", "io-uring", "vector-search", "in-memory"]
 categories = ["database-implementations", "network-programming"]
 
 [dependencies]
@@ -21,6 +21,16 @@ libc = "0.2"
 # High-performance drop-in global allocator replacing the system malloc
 mimalloc = "0.1"
 
+# Zero-poison, compact read-write locks and mutexes for 256-shard concurrency
+parking_lot = "0.12"
+
+# Low-level socket configuration (SO_REUSEPORT multi-acceptor listeners per worker core)
+socket2 = { version = "0.5", features = ["all"] }
+
+# Embedded sandboxed Lua 5.4 scripting runtime (EVAL / EVALSHA / redis.call)
+mlua = { version = "0.10", features = ["lua54", "vendored", "send"] }
+sha1 = "0.10"
+
 # Async I/O extension traits (AsyncReadExt, AsyncWriteExt)
 futures-lite = "1.13"
 futures-util = "0.3"
@@ -30,7 +40,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pe
 # Embedded Studio Management HTTP & WebSocket Engine
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors"] }
 

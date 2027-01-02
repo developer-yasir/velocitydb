@@ -149,7 +149,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(dir) = data_dir_override {
         let _ = std::fs::create_dir_all(&dir);
-        config.aof_path = format!("{}/veldis.aof", dir.trim_end_matches('/'));
+        let dir_clean = dir.trim_end_matches('/');
+        config.aof_path = format!("{dir_clean}/veldis.aof");
+        config.snapshot_path = format!("{dir_clean}/veldis.vdb");
     }
     if let Some(ao) = appendonly_override {
         config.aof_enabled = ao;

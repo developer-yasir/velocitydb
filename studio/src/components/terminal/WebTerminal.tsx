@@ -26,7 +26,7 @@ const INITIAL_GREETING: TerminalLine[] = [
   {
     id: "g-1",
     type: "system",
-    content: "Veldis v1.0.0-enterprise (x86_64-unknown-linux-gnu / io_uring)",
+    content: "Veldis v2.0.0-enterprise (x86_64-unknown-linux-gnu / Lua 5.4 / HNSW)",
     timestamp: "12:00:00",
   },
   {
@@ -358,7 +358,7 @@ export function WebTerminal() {
         responseLine = {
           id: `res-${Date.now()}`,
           type: "system",
-          content: `Veldis Commands Guide:\r\n- SET key value [EX sec]    : Set key with optional TTL\r\n- GET key                   : Get key value\r\n- DEL key                   : Delete key\r\n- INCR / DECR key           : Atomic integer counters\r\n- HSET / HGETALL key ...    : Hash field operations\r\n- LPUSH / LRANGE key ...    : List queue operations\r\n- ZADD / ZRANGE key ...     : Sorted Set leaderboard\r\n- TTL key / EXPIRE key sec  : Expiration management\r\n- KEYS / SCAN               : Inspect keyspace\r\n- PING [msg]                : Probe connection latency\r\n- CLUSTER INFO / SLOTS      : Show cluster topology state\r\n- INFO / CONFIG GET *       : Live server stats & config\r\n- CLEAR                     : Clear the terminal console`,
+          content: `Veldis v2.0 Commands Guide:\r\n- SET key value [EX sec]        : Set key with optional TTL\r\n- GET / GETDEL / APPEND / STRLEN: String operations\r\n- DEL / UNLINK / RENAME key     : Keyspace management\r\n- INCR / DECR key               : Atomic integer counters\r\n- HSET / HMGET / HINCRBY        : Hash field operations\r\n- SADD / SMEMBERS / SISMEMBER   : Unordered Set operations\r\n- LPUSH / LRANGE key ...        : List queue operations\r\n- ZADD / ZRANK / ZINCRBY        : Sorted Set leaderboard\r\n- EVAL / EVALSHA / SCRIPT       : Embedded Lua 5.4 scripting\r\n- VADD / VSEARCH / VDEL / VINFO : HNSW AI Vector Similarity Search\r\n- SAVE / BGSAVE / BGREWRITEAOF  : Binary .vdb snapshots & AOF compaction\r\n- HELLO 3 / MEMORY USAGE key    : RESP3 handshake & per-key RAM usage\r\n- TTL key / EXPIRE / PERSIST    : Expiration management\r\n- KEYS / SCAN / PING / INFO     : Inspect keyspace & live server stats\r\n- CLEAR                         : Clear the terminal console`,
           latency: defaultLatency,
           timestamp: timeStr,
         };

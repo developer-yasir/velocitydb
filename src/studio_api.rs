@@ -830,9 +830,114 @@ pub fn create_studio_router(state: StudioState) -> Router {
                 .delete(delete_key_handler),
         )
         .route("/ws/telemetry", get(ws_telemetry_handler))
+        .route("/metrics", get(metrics_handler))
+        .route("/readyz", get(readyz_handler))
         .layer(middleware::from_fn(studio_auth_middleware))
         .layer(cors)
         .with_state(state)
+}
+
+async fn readyz_handler(State(state): State<StudioState>) -> impl IntoResponse {
+    if state.engine.is_some() {
+        (StatusCode::OK, "ready\n")
+    } else {
+        (StatusCode::OK, "standalone\n")
+    }
+}
+
+async fn metrics_handler(State(state): State<StudioState>) -> impl IntoResponse {
+    let body = if let Some(ref ctx) = state.engine {
+        let total_ops = crate::network::GLOBAL_TOTAL_OPS.load(std::sync::atomic::Ordering::Relaxed);
+        let active_conns = crate::network::GLOBAL_ACTIVE_CONNS.load(std::sync::atomic::Ordering::Relaxed);
+        let (p50_us, p99_us) = ctx.latency.p50_p99_micros();
+        let mem_bytes = ctx.cache.memory_usage();
+        let rss_bytes = read_process_rss_bytes().unwrap_or(0);
+        let keys_total = ctx.cache.len();
+        let evictions = ctx.cache.evictions_count();
+        let expired = ctx.cache.expired_count();
+        let aof_bytes = ctx.aof.total_bytes_written();
+        let aof_records = ctx.aof.total_records_appended();
+        let vector_indexes = ctx.vector_engine.index_count();
+        let total_vectors = ctx.vector_engine.total_vectors();
+        let lua_scripts = ctx.lua_registry.count();
+        let uptime_secs = ctx.start_time.elapsed().as_secs();
+
+        format!(
+            "# HELP veldis_info Veldis build metadata\n\
+             # TYPE veldis_info gauge\n\
+             veldis_info{{version=\"{}\",io_engine=\"{}\"}} 1\n\
+             # HELP veldis_uptime_seconds Server uptime in seconds\n\
+             # TYPE veldis_uptime_seconds counter\n\
+             veldis_uptime_seconds {uptime_secs}\n\
+             # HELP veldis_ops_total Total RESP commands executed\n\
+             # TYPE veldis_ops_total counter\n\
+             veldis_ops_total {total_ops}\n\
+             # HELP veldis_active_connections Active TCP connections\n\
+             # TYPE veldis_active_connections gauge\n\
+             veldis_active_connections {active_conns}\n\
+             # HELP veldis_latency_microseconds Command execution latency percentiles\n\
+             # TYPE veldis_latency_microseconds gauge\n\
+             veldis_latency_microseconds{{quantile=\"0.5\"}} {p50_us}\n\
+             veldis_latency_microseconds{{quantile=\"0.99\"}} {p99_us}\n\
+             # HELP veldis_memory_used_bytes Estimated logical keyspace memory in bytes\n\
+             # TYPE veldis_memory_used_bytes gauge\n\
+             veldis_memory_used_bytes {mem_bytes}\n\
+             # HELP veldis_process_resident_memory_bytes Process RSS in bytes\n\
+             # TYPE veldis_process_resident_memory_bytes gauge\n\
+             veldis_process_resident_memory_bytes {rss_bytes}\n\
+             # HELP veldis_keys_total Total live keys in store\n\
+             # TYPE veldis_keys_total gauge\n\
+             veldis_keys_total {keys_total}\n\
+             # HELP veldis_evictions_total Total evicted keys\n\
+             # TYPE veldis_evictions_total counter\n\
+             veldis_evictions_total {evictions}\n\
+             # HELP veldis_expired_keys_total Total expired keys purged\n\
+             # TYPE veldis_expired_keys_total counter\n\
+             veldis_expired_keys_total {expired}\n\
+             # HELP veldis_aof_bytes_written Total bytes flushed to AOF\n\
+             # TYPE veldis_aof_bytes_written counter\n\
+             veldis_aof_bytes_written {aof_bytes}\n\
+             # HELP veldis_aof_records_total Total AOF commands appended\n\
+             # TYPE veldis_aof_records_total counter\n\
+             veldis_aof_records_total {aof_records}\n\
+             # HELP veldis_vector_indexes_total Number of active HNSW vector indexes\n\
+             # TYPE veldis_vector_indexes_total gauge\n\
+             veldis_vector_indexes_total {vector_indexes}\n\
+             # HELP veldis_vectors_total Total indexed AI vectors across all HNSW indexes\n\
+             # TYPE veldis_vectors_total gauge\n\
+             veldis_vectors_total {total_vectors}\n\
+             # HELP veldis_lua_scripts_cached Number of compiled Lua scripts in registry\n\
+             # TYPE veldis_lua_scripts_cached gauge\n\
+             veldis_lua_scripts_cached {lua_scripts}\n",
+            env!("CARGO_PKG_VERSION"),
+            ctx.config.io_engine,
+        )
+    } else {
+        let t = state.telemetry.read().await;
+        format!(
+            "# HELP veldis_info Veldis build metadata\n\
+             # TYPE veldis_info gauge\n\
+             veldis_info{{version=\"{}\",io_engine=\"standalone\"}} 1\n\
+             # HELP veldis_keys_total Total live keys observed\n\
+             # TYPE veldis_keys_total gauge\n\
+             veldis_keys_total {}\n\
+             # HELP veldis_rps Current observed operations per second\n\
+             # TYPE veldis_rps gauge\n\
+             veldis_rps {}\n",
+            env!("CARGO_PKG_VERSION"),
+            t.total_keys,
+            t.rps
+        )
+    };
+
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
 }
 
 /// Spawns the Veldis Studio HTTP/WebSocket management server on a background OS thread

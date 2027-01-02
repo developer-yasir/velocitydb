@@ -85,7 +85,7 @@ export function Sidebar() {
                 </span>
               </div>
               <span className="text-[10px] text-zinc-400 font-mono tracking-tight">
-                v1.0.0-enterprise
+                v2.0.0-enterprise
               </span>
             </div>
           )}

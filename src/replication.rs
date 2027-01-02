@@ -268,6 +268,17 @@ pub fn create_cache_snapshot(cache: &LocalCache) -> Vec<u8> {
                 out.extend_from_slice(&rec);
             }
         }
+        CacheValue::Set(s) => {
+            for m in s.iter() {
+                let hdr = format!("*3\r\n$4\r\nSADD\r\n${}\r\n", key.len());
+                out.extend_from_slice(hdr.as_bytes());
+                out.extend_from_slice(key);
+                let tail = format!("\r\n${}\r\n", m.len());
+                out.extend_from_slice(tail.as_bytes());
+                out.extend_from_slice(m);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
         CacheValue::Stream(s) => {
             for entry in &s.entries {
                 let id_str = entry.id.format();
