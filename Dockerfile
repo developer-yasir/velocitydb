@@ -1,5 +1,5 @@
 # Stage 1: Build optimized release binary
-FROM rust:1.85-bookworm AS builder
+FROM rust:bookworm AS builder
 
 WORKDIR /usr/src/velocitydb
 
