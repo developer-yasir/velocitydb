@@ -1,4 +1,4 @@
-//! FAANG-Grade Mastermind Stress & Live Proof Benchmark Suite for VelocityDB.
+//! FAANG-Grade Mastermind Stress & Live Proof Benchmark Suite for Veldis.
 //!
 //! # Verification Objectives:
 //! 1. **Massive Concurrency**: 10,000 simultaneous asynchronous client sessions.
@@ -17,11 +17,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use velocitydb::aof::{AlignedBuffer, AofEngine, AofSyncMode, DEFAULT_AOF_BUFFER_CAPACITY};
-use velocitydb::db::LocalCache;
-use velocitydb::network::{self, BatchWriter};
-use velocitydb::parser;
-use velocitydb::pubsub::{self, PubSubHub};
+use veldis::aof::{AlignedBuffer, AofEngine, AofSyncMode, DEFAULT_AOF_BUFFER_CAPACITY};
+use veldis::db::LocalCache;
+use veldis::network::{self, BatchWriter};
+use veldis::parser;
+use veldis::pubsub::{self, PubSubHub};
 
 /// Total number of concurrent client sessions.
 const TOTAL_CLIENTS: usize = 10_000;
@@ -97,7 +97,7 @@ fn get_resident_memory_bytes() -> usize {
 #[test]
 fn test_advanced_mastermind_stress_10000_clients_p99_sla() {
     println!("\n================================================================================");
-    println!("     VELOCITYDB MASTERMIND BENCHMARK: 10,000 CLIENTS (ZADD, HSET, PUBSUB, AOF)  ");
+    println!("     VELDIS MASTERMIND BENCHMARK: 10,000 CLIENTS (ZADD, HSET, PUBSUB, AOF)  ");
     println!("================================================================================");
 
     let initial_rss_bytes = get_resident_memory_bytes();

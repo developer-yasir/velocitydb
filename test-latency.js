@@ -1,5 +1,5 @@
 /**
- * VelocityDB Studio - End-to-End WebSocket Latency & Reality Verification Suite
+ * Veldis Studio - End-to-End WebSocket Latency & Reality Verification Suite
  * Fires 100 sequential real-time ping frames over ws://127.0.0.1:8080/ws/telemetry
  * and verifies hardware-backed metrics.
  */
@@ -8,7 +8,7 @@ const WS_URL = process.env.WS_URL || "ws://127.0.0.1:8080/ws/telemetry";
 const TOTAL_PINGS = 100;
 
 console.log("================================================================================");
-console.log("VELOCITYDB STUDIO — AGGRESSIVE HARDWARE LATENCY AUDIT");
+console.log("VELDIS STUDIO — AGGRESSIVE HARDWARE LATENCY AUDIT");
 console.log("Target Engine Socket: " + WS_URL);
 console.log("Total Probes:         " + TOTAL_PINGS + " sequential round-trip ping frames");
 console.log("================================================================================\n");
@@ -18,11 +18,11 @@ async function runAudit() {
 
   await new Promise((resolve, reject) => {
     socket.onopen = () => {
-      console.log("🟢 WebSocket Handshake Established with VelocityDB Management Plane (:8080)");
+      console.log("🟢 WebSocket Handshake Established with Veldis Management Plane (:8080)");
       resolve();
     };
     socket.onerror = (err) => {
-      reject(new Error("Failed to connect to " + WS_URL + ". Is VelocityDB running? " + err.message));
+      reject(new Error("Failed to connect to " + WS_URL + ". Is Veldis running? " + err.message));
     };
   });
 

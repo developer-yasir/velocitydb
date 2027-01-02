@@ -1,4 +1,4 @@
-//! Zero-Blocking Asynchronous Disk Persistence (AOF - Append Only File) for VelocityDB.
+//! Zero-Blocking Asynchronous Disk Persistence (AOF - Append Only File) for Veldis.
 //!
 //! # Architecture & Performance Guarantees:
 //! - **Zero Blocking on RAM Operations (3M+ RPS Architecture)**: Mutating commands (`SET`, `DEL`,
@@ -34,7 +34,7 @@ pub const DIRECT_IO_ALIGNMENT: usize = 4096;
 pub const DEFAULT_AOF_BUFFER_CAPACITY: usize = 65536;
 
 /// Default AOF file name.
-pub const DEFAULT_AOF_FILENAME: &str = "velocity_appendonly.aof";
+pub const DEFAULT_AOF_FILENAME: &str = "veldis_appendonly.aof";
 
 /// AOF fsync / durability policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1019,7 +1019,7 @@ impl SharedAofEngine {
     pub fn spawn_writer_thread(&self) -> std::io::Result<std::thread::JoinHandle<()>> {
         let engine = self.clone();
         std::thread::Builder::new()
-            .name("velocitydb-aof-writer".to_string())
+            .name("veldis-aof-writer".to_string())
             .spawn(move || {
                 if engine.sync_mode == AofSyncMode::No {
                     return;

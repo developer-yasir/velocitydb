@@ -1,29 +1,29 @@
 services:
-  velocitydb:
-    image: ghcr.io/developer-yasir/velocitydb:latest
+  veldis:
+    image: ghcr.io/developer-yasir/veldis:latest
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: velocitydb-core
+    container_name: veldis-core
     restart: unless-stopped
     ports:
       - "6379:6379"
       - "8080:8080"
       - "16379:16379"
     environment:
-      VELOCITY_BIND_ADDR: "0.0.0.0:6379"
+      VELDIS_BIND_ADDR: "0.0.0.0:6379"
       STUDIO_BIND_ADDR: "0.0.0.0:8080"
-      VELOCITY_DATA_DIR: "/opt/velocitydb/data"
-      VELOCITY_APPENDONLY: "yes"
-      VELOCITY_AOF_FSYNC: "everysec"
-      VELOCITY_IO_ENGINE: "epoll"
-      VELOCITY_MAX_MEMORY: "0"
-      VELOCITY_EVICTION_POLICY: "allkeys-lru"
+      VELDIS_DATA_DIR: "/opt/veldis/data"
+      VELDIS_APPENDONLY: "yes"
+      VELDIS_AOF_FSYNC: "everysec"
+      VELDIS_IO_ENGINE: "epoll"
+      VELDIS_MAX_MEMORY: "0"
+      VELDIS_EVICTION_POLICY: "allkeys-lru"
       # Set in production to enforce AUTH and protect Studio API:
-      # VELOCITY_REQUIRE_PASS: "change-me"
+      # VELDIS_REQUIRE_PASS: "change-me"
       # STUDIO_AUTH_TOKEN: "change-me"
     volumes:
-      - velocitydb_data:/opt/velocitydb/data
+      - veldis_data:/opt/veldis/data
     ulimits:
       memlock:
         soft: -1
@@ -38,12 +38,12 @@ services:
       retries: 3
       start_period: 5s
 
-  velocitydb-studio:
-    image: ghcr.io/developer-yasir/velocitydb-studio:latest
+  veldis-studio:
+    image: ghcr.io/developer-yasir/veldis-studio:latest
     build:
       context: ./studio
       dockerfile: Dockerfile
-    container_name: velocitydb-studio
+    container_name: veldis-studio
     restart: unless-stopped
     ports:
       - "3000:3000"
@@ -51,8 +51,8 @@ services:
       NEXT_PUBLIC_API_URL: "http://localhost:8080"
       NEXT_PUBLIC_WS_URL: "ws://localhost:8080"
     depends_on:
-      velocitydb:
+      veldis:
         condition: service_healthy
 
 volumes:
-  velocitydb_data:
+  veldis_data:

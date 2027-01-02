@@ -11,10 +11,10 @@ import {
   HardDrive,
   RefreshCw,
 } from "lucide-react";
-import { VelocityNode } from "@/types";
-import { useVelocityTelemetry } from "@/hooks/useVelocityTelemetry";
+import { VeldisNode } from "@/types";
+import { useVeldisTelemetry } from "@/hooks/useVeldisTelemetry";
 
-const CLUSTER_NODES: VelocityNode[] = [
+const CLUSTER_NODES: VeldisNode[] = [
   {
     id: "node-1",
     name: "node-01.local (Leader)",
@@ -57,10 +57,10 @@ const CLUSTER_NODES: VelocityNode[] = [
 ];
 
 export function Navbar() {
-  const [selectedNode, setSelectedNode] = useState<VelocityNode>(CLUSTER_NODES[0]);
+  const [selectedNode, setSelectedNode] = useState<VeldisNode>(CLUSTER_NODES[0]);
   const [isNodeDropdownOpen, setIsNodeDropdownOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const { telemetry, connectionState } = useVelocityTelemetry();
+  const { telemetry, connectionState } = useVeldisTelemetry();
 
   const handleRefresh = () => {
     setIsRefreshing(true);
@@ -126,8 +126,8 @@ export function Navbar() {
 
           <span className="text-xs font-semibold tracking-tight font-mono">
             {isConnected
-              ? `Connected to VelocityDB via port ${selectedNode.clientPort}`
-              : "Connecting to VelocityDB (:8080)..."}
+              ? `Connected to Veldis via port ${selectedNode.clientPort}`
+              : "Connecting to Veldis (:8080)..."}
           </span>
         </div>
 

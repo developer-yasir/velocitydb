@@ -10,14 +10,14 @@ import { RpsDataPoint } from "@/components/dashboard/LiveRpsChart";
 import { CoreTelemetry } from "@/components/dashboard/CoreUtilizationGrid";
 import { getWsBaseUrl } from "@/lib/api-config";
 
-interface UseVelocityTelemetryOptions {
+interface UseVeldisTelemetryOptions {
   url?: string;
   maxHistoryPoints?: number;
   initialBaseDelayMs?: number;
   maxDelayMs?: number;
 }
 
-interface UseVelocityTelemetryReturn {
+interface UseVeldisTelemetryReturn {
   telemetry: TelemetryPayload | null;
   rpsHistory: RpsDataPoint[];
   cores: CoreTelemetry[];
@@ -33,9 +33,9 @@ const DEFAULT_MAX_POINTS = 30;
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 16000;
 
-export function useVelocityTelemetry(
-  options: UseVelocityTelemetryOptions = {}
-): UseVelocityTelemetryReturn {
+export function useVeldisTelemetry(
+  options: UseVeldisTelemetryOptions = {}
+): UseVeldisTelemetryReturn {
   const {
     url,
     maxHistoryPoints = DEFAULT_MAX_POINTS,

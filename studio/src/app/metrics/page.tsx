@@ -13,11 +13,11 @@ import {
   TrendingDown,
   RefreshCw,
 } from "lucide-react";
-import { useVelocityTelemetry } from "@/hooks/useVelocityTelemetry";
+import { useVeldisTelemetry } from "@/hooks/useVeldisTelemetry";
 
 export default function MetricsPage() {
   const [selectedCore, setSelectedCore] = useState<number>(0);
-  const { telemetry, connectionState } = useVelocityTelemetry();
+  const { telemetry, connectionState } = useVeldisTelemetry();
 
   const cores =
     telemetry?.cpu_cores && telemetry.cpu_cores.length > 0

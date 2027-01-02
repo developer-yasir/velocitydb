@@ -23,7 +23,7 @@ const config: Config = {
           border: "rgba(255, 255, 255, 0.08)",
           hover: "#1a2232",
         },
-        velocity: {
+        veldis: {
           cyan: "#00f2fe",
           blue: "#0070f3",
           orange: "#f97316",

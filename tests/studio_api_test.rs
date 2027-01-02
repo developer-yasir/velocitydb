@@ -1,10 +1,10 @@
-//! Integration tests for the embedded VelocityDB Studio HTTP & WebSocket Server (Axum + Tokio)
+//! Integration tests for the embedded Veldis Studio HTTP & WebSocket Server (Axum + Tokio)
 
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
-use velocitydb::network::{ServerContext, ServerRuntimeConfig};
-use velocitydb::studio_api::{
+use veldis::network::{ServerContext, ServerRuntimeConfig};
+use veldis::studio_api::{
     create_studio_router, KeyMetadataDto, StudioKeyStore, StudioState, TelemetryData,
 };
 
@@ -54,7 +54,7 @@ async fn test_studio_key_store_crud_lifecycle() {
 
     // 2. Insert new key with CRC16 slot calculation
     let test_key = "{tenant:999}payment:tx_4821";
-    let slot = velocitydb::db::key_slot(test_key.as_bytes());
+    let slot = veldis::db::key_slot(test_key.as_bytes());
     let target_node = if slot < 5462 {
         "node-01:6379"
     } else if slot < 10923 {
@@ -111,7 +111,7 @@ async fn test_studio_router_construction_and_live_exec() {
     let key_store = Arc::new(RwLock::new(StudioKeyStore::new_with_defaults()));
     let mut cfg = ServerRuntimeConfig::from_env("127.0.0.1:6399");
     cfg.aof_enabled = false;
-    cfg.aof_sync_mode = velocitydb::aof::AofSyncMode::No;
+    cfg.aof_sync_mode = veldis::aof::AofSyncMode::No;
     let ctx = ServerContext::new(cfg).expect("build test server context");
 
     let state = StudioState::with_engine(telemetry, key_store, ctx);

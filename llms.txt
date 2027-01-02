@@ -1,20 +1,21 @@
-# VelocityDB
+# Veldis
 
 > Multi-core Redis-compatible (RESP2/RESP3) in-memory key-value database written in Rust (`tokio` epoll default + optional `glommio` `io_uring`, 256-shard `SharedCache`, `mimalloc`, Direct-I/O AOF, TLS/mTLS + ACL security, and an embedded Next.js Studio UI).
 
-- Repository: https://github.com/developer-yasir/velocitydb
+- Repository: https://github.com/developer-yasir/veldis
 - License: Apache-2.0 (`LICENSE`; enterprise support in `COMMERCIAL.md`)
-- Pre-built Linux x86_64 Binary: https://github.com/developer-yasir/velocitydb/releases/download/latest/velocitydb-linux-x86_64.tar.gz
-- Docker Images: `ghcr.io/developer-yasir/velocitydb:latest`, `ghcr.io/developer-yasir/velocitydb-studio:latest`
+- Pre-built Linux x86_64 Binary: https://github.com/developer-yasir/veldis/releases/download/latest/veldis-linux-x86_64.tar.gz
+- Docker Images: `ghcr.io/developer-yasir/veldis:latest`, `ghcr.io/developer-yasir/veldis-studio:latest`
 
 ## Verified Head-to-Head Benchmark vs Redis 7.0.15 (4-vCPU Linux VM, `redis-benchmark 7.0.15 -r 100000`)
-- `SET -c 50 -n 100000 -P 1`: VelocityDB RAM 104,712 RPS (P50 0.215 ms) / AOF 120,627 RPS vs Redis 123,916 RPS (P50 0.207 ms)
-- `GET -c 50 -n 100000 -P 1`: VelocityDB RAM 120,627 RPS (P50 0.223 ms) vs Redis 140,845 RPS (P50 0.183 ms)
-- `SET/GET --threads 4 -c 50 -n 100000 -P 1`: VelocityDB RAM 133,156 SET / 132,979 GET RPS (P50 0.199 / 0.223 ms) vs Redis 99,305 SET / 99,602 GET RPS (P50 0.407 / 0.367 ms)
-- `SET -c 50 -n 500000 -P 16`: VelocityDB RAM 1,207,730 RPS (P50 0.335 ms) / AOF 1,126,126 RPS vs Redis 1,037,344 RPS (P50 0.695 ms)
-- `GET -c 50 -n 500000 -P 16`: VelocityDB RAM 1,474,926 RPS (P50 0.303 ms) / AOF 1,355,014 RPS vs Redis 1,193,317 RPS (P50 0.607 ms)
-- `SET -c 150 -n 1000000 -P 50`: VelocityDB RAM 3,546,099 RPS (P50 1.431 ms) / AOF 1,785,714 RPS vs Redis 1,390,821 RPS (P50 4.975 ms)
-- `GET -c 150 -n 1000000 -P 50`: VelocityDB RAM 3,759,399 RPS (P50 1.343 ms) / AOF 3,906,250 RPS (P50 1.263 ms) vs Redis 1,631,321 RPS (P50 4.207 ms)
+- `SET -c 50 -n 100000 -P 1`: Veldis RAM 100,100 RPS (P50 0.223 ms) / AOF 106,496 RPS vs Redis 116,686 RPS (P50 0.215 ms)
+- `GET -c 50 -n 100000 -P 1`: Veldis RAM 119,617 RPS (P50 0.223 ms) / AOF 129,870 RPS (P50 0.199 ms) vs Redis 121,803 RPS (P50 0.215 ms)
+- `SET --threads 4 -c 50 -n 100000 -P 1`: Veldis RAM 133,156 RPS (P50 0.199 ms) vs Redis 99,602 RPS (P50 0.415 ms)
+- `GET --threads 4 -c 50 -n 100000 -P 1`: Veldis RAM 199,601 RPS (P50 0.175 ms) vs Redis 99,900 RPS (P50 0.399 ms)
+- `SET -c 50 -n 500000 -P 16`: Veldis RAM 1,302,083 RPS (P50 0.327 ms) / AOF 1,160,093 RPS vs Redis 1,243,781 RPS (P50 0.559 ms)
+- `GET -c 50 -n 500000 -P 16`: Veldis RAM 1,400,560 RPS (P50 0.343 ms) / AOF 1,420,455 RPS vs Redis 1,282,051 RPS (P50 0.551 ms)
+- `SET -c 150 -n 1000000 -P 50`: Veldis RAM 3,731,343 RPS (P50 1.407 ms) / AOF 1,686,341 RPS vs Redis 1,388,889 RPS (P50 4.999 ms)
+- `GET -c 150 -n 1000000 -P 50`: Veldis RAM 3,105,590 RPS (P50 1.615 ms) / AOF 3,787,879 RPS (P50 1.311 ms) vs Redis 1,615,509 RPS (P50 4.303 ms)
 
 ## Contact
 - Author: Yasir Saleem (engyasirkhan383@gmail.com)

@@ -10,7 +10,7 @@ export type NavItem = {
 
 export type ConnectionStatus = "connected" | "connecting" | "disconnected" | "error";
 
-export interface VelocityNode {
+export interface VeldisNode {
   id: string;
   name: string;
   host: string;
@@ -60,7 +60,7 @@ export interface KeyRecord {
   value?: string;
 }
 
-export interface IVelocityKey {
+export interface IVeldisKey {
   key: string;
   key_type: string;
   slot: number;

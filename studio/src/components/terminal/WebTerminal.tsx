@@ -26,7 +26,7 @@ const INITIAL_GREETING: TerminalLine[] = [
   {
     id: "g-1",
     type: "system",
-    content: "VelocityDB v1.0.0-enterprise (x86_64-unknown-linux-gnu / io_uring)",
+    content: "Veldis v1.0.0-enterprise (x86_64-unknown-linux-gnu / io_uring)",
     timestamp: "12:00:00",
   },
   {
@@ -313,7 +313,7 @@ export function WebTerminal() {
             responseLine = {
               id: `res-${Date.now()}`,
               type: "error",
-              content: `-ERR VelocityDB server offline (${API_BASE_URL})`,
+              content: `-ERR Veldis server offline (${API_BASE_URL})`,
               latency: defaultLatency,
               timestamp: timeStr,
             };
@@ -358,7 +358,7 @@ export function WebTerminal() {
         responseLine = {
           id: `res-${Date.now()}`,
           type: "system",
-          content: `VelocityDB Commands Guide:\r\n- SET key value [EX sec]    : Set key with optional TTL\r\n- GET key                   : Get key value\r\n- DEL key                   : Delete key\r\n- INCR / DECR key           : Atomic integer counters\r\n- HSET / HGETALL key ...    : Hash field operations\r\n- LPUSH / LRANGE key ...    : List queue operations\r\n- ZADD / ZRANGE key ...     : Sorted Set leaderboard\r\n- TTL key / EXPIRE key sec  : Expiration management\r\n- KEYS / SCAN               : Inspect keyspace\r\n- PING [msg]                : Probe connection latency\r\n- CLUSTER INFO / SLOTS      : Show cluster topology state\r\n- INFO / CONFIG GET *       : Live server stats & config\r\n- CLEAR                     : Clear the terminal console`,
+          content: `Veldis Commands Guide:\r\n- SET key value [EX sec]    : Set key with optional TTL\r\n- GET key                   : Get key value\r\n- DEL key                   : Delete key\r\n- INCR / DECR key           : Atomic integer counters\r\n- HSET / HGETALL key ...    : Hash field operations\r\n- LPUSH / LRANGE key ...    : List queue operations\r\n- ZADD / ZRANGE key ...     : Sorted Set leaderboard\r\n- TTL key / EXPIRE key sec  : Expiration management\r\n- KEYS / SCAN               : Inspect keyspace\r\n- PING [msg]                : Probe connection latency\r\n- CLUSTER INFO / SLOTS      : Show cluster topology state\r\n- INFO / CONFIG GET *       : Live server stats & config\r\n- CLEAR                     : Clear the terminal console`,
           latency: defaultLatency,
           timestamp: timeStr,
         };
@@ -479,7 +479,7 @@ export function WebTerminal() {
           <div className="flex items-center gap-2 pl-2 text-zinc-400 text-xs">
             <TerminalIcon className="w-3.5 h-3.5 text-cyan-400" />
             <span className="font-semibold text-zinc-300">
-              ubuntu@velocitydb-aws-node-01: ~ (io_uring raw socket session • port 6379)
+              ubuntu@veldis-aws-node-01: ~ (io_uring raw socket session • port 6379)
             </span>
           </div>
         </div>
@@ -524,7 +524,7 @@ export function WebTerminal() {
           <div key={l.id} className="space-y-1">
             {l.type === "command" && (
               <div className="flex items-center gap-2 text-white font-bold">
-                <span className="text-cyan-400 select-none">velocitydb:6379&gt;</span>
+                <span className="text-cyan-400 select-none">veldis:6379&gt;</span>
                 <span className="text-white">{l.content}</span>
               </div>
             )}
@@ -589,7 +589,7 @@ export function WebTerminal() {
       {/* Terminal Command Input Prompt */}
       <div className="p-3.5 bg-[#0a0d16] border-t border-white/[0.08] flex items-center gap-3 select-none">
         <span className="text-cyan-400 font-bold pl-2 flex items-center gap-1 shrink-0">
-          <span>velocitydb:6379</span>
+          <span>veldis:6379</span>
           <ChevronRight className="w-4 h-4 text-cyan-400" />
         </span>
 

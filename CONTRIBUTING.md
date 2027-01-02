@@ -1,4 +1,4 @@
-# Contributing to VelocityDB
+# Contributing to Veldis
 
 Contributions, bug reports, benchmarks, and pull requests are welcome!
 
@@ -13,7 +13,7 @@ cargo test --test studio_api_test
 cargo test --test stress_test
 
 # Build release binary
-cargo build --release --bin velocitydb
+cargo build --release --bin veldis
 ```
 
 ## Good Areas to Contribute

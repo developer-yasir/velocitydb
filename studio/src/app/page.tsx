@@ -5,7 +5,7 @@ import { MetricCards } from "@/components/dashboard/MetricCards";
 import { LiveRpsChart } from "@/components/dashboard/LiveRpsChart";
 import { CoreUtilizationGrid } from "@/components/dashboard/CoreUtilizationGrid";
 import { PulseLiveLog, WireCommand } from "@/components/dashboard/PulseLiveLog";
-import { useVelocityTelemetry } from "@/hooks/useVelocityTelemetry";
+import { useVeldisTelemetry } from "@/hooks/useVeldisTelemetry";
 import { ShieldCheck, Activity, Zap, RefreshCw, AlertCircle } from "lucide-react";
 
 export default function PulseDashboardPage() {
@@ -18,7 +18,7 @@ export default function PulseDashboardPage() {
     isPaused,
     togglePause,
     manualReconnect,
-  } = useVelocityTelemetry({
+  } = useVeldisTelemetry({
     maxHistoryPoints: 40,
   });
 

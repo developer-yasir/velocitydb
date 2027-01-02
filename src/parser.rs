@@ -1,4 +1,4 @@
-//! Zero-Copy RESP (Redis Serialization Protocol) Parser for VelocityDB.
+//! Zero-Copy RESP (Redis Serialization Protocol) Parser for Veldis.
 //!
 //! # Architecture & Performance Guarantees:
 //! - **Zero Heap Allocations**: All parsed frames return `&'a [u8]` slices directly referencing

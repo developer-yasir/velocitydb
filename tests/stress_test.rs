@@ -1,4 +1,4 @@
-//! FAANG-Grade Infrastructure Stress & P99 Latency Verification Suite for VelocityDB.
+//! FAANG-Grade Infrastructure Stress & P99 Latency Verification Suite for Veldis.
 //!
 //! # Verification Objectives:
 //! 1. **Massive Concurrency**: Simulates 10,000 asynchronous concurrent client sessions
@@ -14,9 +14,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use velocitydb::db::LocalCache;
-use velocitydb::network::{self, BatchWriter};
-use velocitydb::parser;
+use veldis::db::LocalCache;
+use veldis::network::{self, BatchWriter};
+use veldis::parser;
 
 /// Total number of concurrent client sessions.
 const TOTAL_CLIENTS: usize = 10_000;
@@ -92,7 +92,7 @@ fn get_resident_memory_bytes() -> usize {
 #[test]
 fn test_ruthless_stress_10000_clients_p99_sla() {
     println!("\n================================================================================");
-    println!("          VELOCITYDB FAANG-GRADE STRESS SUITE: 10,000 CLIENTS P99 SLA           ");
+    println!("          VELDIS FAANG-GRADE STRESS SUITE: 10,000 CLIENTS P99 SLA           ");
     println!("================================================================================");
 
     let initial_rss_bytes = get_resident_memory_bytes();

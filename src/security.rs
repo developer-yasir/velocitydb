@@ -1,4 +1,4 @@
-//! Enterprise Security Subsystem for VelocityDB: Role-Based Access Control (ACL) & Native Async TLS.
+//! Enterprise Security Subsystem for Veldis: Role-Based Access Control (ACL) & Native Async TLS.
 //!
 //! # Architecture & Performance Guarantees:
 //! - **Zero-Allocation O(1) Authentication & Authorization**: Permissions are modeled as a 64-bit
@@ -143,11 +143,11 @@ impl Default for AclEngine {
 impl AclEngine {
     /// Creates a clean `AclEngine` with no hardcoded passwords.
     ///
-    /// Configures `default` password from `VELOCITY_REQUIRE_PASS` / `REQUIREPASS` if present,
-    /// and optional extra RBAC users from `VELOCITY_ACL_USERS` (`user:pass:read|write|admin`).
+    /// Configures `default` password from `VELDIS_REQUIRE_PASS` / `REQUIREPASS` if present,
+    /// and optional extra RBAC users from `VELDIS_ACL_USERS` (`user:pass:read|write|admin`).
     pub fn new() -> Self {
         let mut users = HashMap::new();
-        let env_pass = std::env::var("VELOCITY_REQUIRE_PASS")
+        let env_pass = std::env::var("VELDIS_REQUIRE_PASS")
             .ok()
             .or_else(|| std::env::var("REQUIREPASS").ok())
             .filter(|s| !s.is_empty());
@@ -168,7 +168,7 @@ impl AclEngine {
             }
         }
 
-        if let Ok(acl_spec) = std::env::var("VELOCITY_ACL_USERS") {
+        if let Ok(acl_spec) = std::env::var("VELDIS_ACL_USERS") {
             for entry in acl_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let parts: Vec<&str> = entry.splitn(3, ':').collect();
                 if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {

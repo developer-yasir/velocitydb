@@ -1,11 +1,11 @@
 #![deny(warnings)]
 
 use mimalloc::MiMalloc;
-use velocitydb::aof::AofSyncMode;
-use velocitydb::network::{
+use veldis::aof::AofSyncMode;
+use veldis::network::{
     parse_eviction_policy, parse_memory_limit, ServerContext, ServerRuntimeConfig,
 };
-use velocitydb::{network, security, studio_api};
+use veldis::{network, security, studio_api};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut data_dir_override: Option<String> = None;
     let mut requirepass_override: Option<String> = None;
     let mut maxmemory_override: Option<usize> = None;
-    let mut policy_override: Option<velocitydb::db::EvictionPolicy> = None;
+    let mut policy_override: Option<veldis::db::EvictionPolicy> = None;
     let mut tls_cert_override: Option<String> = None;
     let mut tls_key_override: Option<String> = None;
     let mut tls_ca_override: Option<String> = None;
@@ -35,8 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "VelocityDB v{} — High-Performance Multi-Core Cache & Store\n\n\
-                     USAGE:\n  velocitydb [OPTIONS]\n\n\
+                    "Veldis v{} — High-Performance Multi-Core Cache & Store\n\n\
+                     USAGE:\n  veldis [OPTIONS]\n\n\
                      OPTIONS:\n  \
                        -p, --port <PORT>                Client RESP listen port (default: 6379)\n  \
                        --bind <IP_OR_ADDR>              Bind IP or IP:PORT (default: 0.0.0.0:6379)\n  \
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "-v" | "--version" => {
-                println!("velocitydb {}", env!("CARGO_PKG_VERSION"));
+                println!("veldis {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "-p" | "--port" if i + 1 < args.len() => {
@@ -149,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(dir) = data_dir_override {
         let _ = std::fs::create_dir_all(&dir);
-        config.aof_path = format!("{}/velocitydb.aof", dir.trim_end_matches('/'));
+        config.aof_path = format!("{}/veldis.aof", dir.trim_end_matches('/'));
     }
     if let Some(ao) = appendonly_override {
         config.aof_enabled = ao;
@@ -191,7 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if !ctx.acl.is_auth_required() {
         eprintln!(
-            "[SECURITY NOTICE] Running without authentication (set VELOCITY_REQUIRE_PASS or --requirepass in production)."
+            "[SECURITY NOTICE] Running without authentication (set VELDIS_REQUIRE_PASS or --requirepass in production)."
         );
     }
 
@@ -206,13 +206,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn resolve_bind_addr() -> String {
-    if let Ok(addr) = std::env::var("VELOCITY_BIND_ADDR") {
+    if let Ok(addr) = std::env::var("VELDIS_BIND_ADDR") {
         if !addr.is_empty() {
             return addr;
         }
     }
 
-    if let Ok(port_str) = std::env::var("VELOCITY_PORT") {
+    if let Ok(port_str) = std::env::var("VELDIS_PORT") {
         if let Ok(port) = port_str.parse::<u16>() {
             return format!("0.0.0.0:{port}");
         }

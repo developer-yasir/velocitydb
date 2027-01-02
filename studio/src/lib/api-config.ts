@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * VelocityDB Studio Network Routing Configuration.
+ * Veldis Studio Network Routing Configuration.
  * 
  * Dynamically resolves the API and WebSocket host from the browser window's location.
  * This guarantees that whether loaded on localhost, a cloud VM,

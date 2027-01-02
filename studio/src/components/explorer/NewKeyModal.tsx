@@ -73,7 +73,7 @@ export function NewKeyModal({ isOpen, onClose, onCreateKey }: NewKeyModalProps) 
                 <span>INJECT NEW DATABASE KEY</span>
               </h2>
               <p className="text-[11px] text-zinc-400 font-normal">
-                Direct write into VelocityDB local cache across 16,384 hash slots.
+                Direct write into Veldis local cache across 16,384 hash slots.
               </p>
             </div>
           </div>
@@ -223,7 +223,7 @@ export function NewKeyModal({ isOpen, onClose, onCreateKey }: NewKeyModalProps) 
               className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-cyan-400 text-black font-black uppercase text-xs hover:bg-cyan-300 transition-all shadow-[0_0_20px_-3px_rgba(0,242,254,0.5)] active:scale-95"
             >
               <Zap className="w-3.5 h-3.5 fill-current" />
-              <span>COMMIT TO VELOCITYDB</span>
+              <span>COMMIT TO VELDIS</span>
             </button>
           </div>
         </form>

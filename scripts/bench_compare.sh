@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${ROOT_DIR}/target/release/velocitydb"
+BIN="${ROOT_DIR}/target/release/veldis"
 TMP_DIR="$(mktemp -d)"
 
 cleanup() {
@@ -18,7 +18,7 @@ trap cleanup EXIT
 
 if [[ ! -x "$BIN" ]]; then
   echo "Building release binary..."
-  (cd "$ROOT_DIR" && cargo build --release --bin velocitydb)
+  (cd "$ROOT_DIR" && cargo build --release --bin veldis)
 fi
 
 for tool in redis-server redis-benchmark; do
@@ -69,13 +69,13 @@ REDIS_PID=""
 "$BIN" --port 16391 --no-studio --data-dir "$TMP_DIR/vdb_ram" --appendonly no >/dev/null 2>&1 &
 VDB_RAM_PID=$!
 wait_ready 16391
-run_suite "VelocityDB (RAM: --appendonly no)" 16391
+run_suite "Veldis (RAM: --appendonly no)" 16391
 kill "$VDB_RAM_PID" && wait "$VDB_RAM_PID" 2>/dev/null || true
 VDB_RAM_PID=""
 
 "$BIN" --port 16392 --no-studio --data-dir "$TMP_DIR/vdb_aof" --appendonly yes --appendfsync everysec >/dev/null 2>&1 &
 VDB_AOF_PID=$!
 wait_ready 16392
-run_suite "VelocityDB (Durable AOF: everysec)" 16392
+run_suite "Veldis (Durable AOF: everysec)" 16392
 kill "$VDB_AOF_PID" && wait "$VDB_AOF_PID" 2>/dev/null || true
 VDB_AOF_PID=""

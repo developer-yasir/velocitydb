@@ -1,4 +1,4 @@
-name: Build and Publish VelocityDB Container Images
+name: Build and Publish Veldis Container Images
 
 on:
   push:
@@ -30,7 +30,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/developer-yasir/velocitydb
+          images: ghcr.io/developer-yasir/veldis
           flavor: |
             latest=auto
           tags: |
@@ -68,7 +68,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/developer-yasir/velocitydb-studio
+          images: ghcr.io/developer-yasir/veldis-studio
           flavor: |
             latest=auto
           tags: |

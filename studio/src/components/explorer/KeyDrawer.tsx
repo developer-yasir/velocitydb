@@ -17,7 +17,7 @@ import {
   AlertTriangle,
   RefreshCw,
 } from "lucide-react";
-import { KeyRecord, IVelocityKey } from "@/types";
+import { KeyRecord, IVeldisKey } from "@/types";
 import { API_BASE_URL } from "@/lib/api-config";
 
 interface KeyDrawerProps {
@@ -65,7 +65,7 @@ export function KeyDrawer({
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       })
-      .then((data: IVelocityKey) => {
+      .then((data: IVeldisKey) => {
         if (!isCancelled) {
           tryFormatInitial(data.value);
           setTtlInput(data.ttl_seconds !== null ? String(data.ttl_seconds) : "-1");
@@ -320,7 +320,7 @@ export function KeyDrawer({
         <div className="p-6 border-t border-white/[0.08] bg-[#0d121c] flex items-center justify-between">
           <button
             onClick={() => {
-              if (confirm(`Are you sure you want to delete key "${keyRecord.key}" from VelocityDB?`)) {
+              if (confirm(`Are you sure you want to delete key "${keyRecord.key}" from Veldis?`)) {
                 onDeleteKey(keyRecord.key);
                 onClose();
               }

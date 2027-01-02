@@ -1,5 +1,5 @@
 # ==============================================================================
-# VelocityDB Studio - Multi-Stage Production Dockerfile (Next.js Standalone)
+# Veldis Studio - Multi-Stage Production Dockerfile (Next.js Standalone)
 # Target: Minimal Alpine container footprint (~90MB), non-root execution
 # ==============================================================================
 

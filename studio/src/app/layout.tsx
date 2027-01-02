@@ -4,9 +4,9 @@ import { Shell } from "@/components/layout/Shell";
 import { ToastProvider } from "@/components/ui/Toast";
 
 export const metadata: Metadata = {
-  title: "VelocityDB Studio — Enterprise Thread-per-Core Cockpit",
+  title: "Veldis Studio — Enterprise Thread-per-Core Cockpit",
   description:
-    "Ultra-high-throughput real-time management console for VelocityDB. Powered by Linux io_uring, 100% lock-free shared-nothing architecture.",
+    "Ultra-high-throughput real-time management console for Veldis. Powered by Linux io_uring, 100% lock-free shared-nothing architecture.",
   icons: {
     icon: "/favicon.ico",
   },

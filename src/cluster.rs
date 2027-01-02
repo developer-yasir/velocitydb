@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Total number of hash slots in VelocityDB Cluster (matching Redis Cluster specification).
+/// Total number of hash slots in Veldis Cluster (matching Redis Cluster specification).
 pub const TOTAL_SLOTS: usize = 16384;
 
 /// Size of the slot bitmap in bytes (16384 bits = 2048 bytes).
@@ -14,7 +14,7 @@ pub const SLOT_BITMAP_BYTES: usize = TOTAL_SLOTS / 8;
 /// Default offset added to the client port to obtain the cluster bus port.
 pub const CLUSTER_BUS_PORT_OFFSET: u16 = 10000;
 
-/// Magic 4-byte header identifying VelocityDB / Redis Cluster bus frames ("RCmb").
+/// Magic 4-byte header identifying Veldis / Redis Cluster bus frames ("RCmb").
 pub const CLUSTER_BUS_MAGIC: [u8; 4] = *b"RCmb";
 
 /// Gossip message types.

@@ -1,4 +1,4 @@
-//! Asynchronous Master-Replica Replication Engine for VelocityDB.
+//! Asynchronous Master-Replica Replication Engine for Veldis.
 //!
 //! # Architecture & Performance Guarantees:
 //! - **Thread-per-Core Shared-Nothing**: Zero cross-thread locks (`Mutex`, `RwLock`, `Arc`), zero
@@ -220,7 +220,7 @@ pub struct ReplicaInfo {
     pub capa_psync2: bool,
 }
 
-/// Replication role of this VelocityDB instance.
+/// Replication role of this Veldis instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationRole {
     Master,

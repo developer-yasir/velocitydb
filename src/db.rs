@@ -1,4 +1,4 @@
-//! Thread-per-Core in-memory database storage for VelocityDB with Enterprise Memory Eviction.
+//! Thread-per-Core in-memory database storage for Veldis with Enterprise Memory Eviction.
 //!
 //! # Architecture & Concurrency Model:
 //! - **Shared-Nothing (Thread-per-Core)**: Data is isolated strictly to the local CPU core's
@@ -419,7 +419,7 @@ impl CacheEntry {
     }
 }
 
-/// Memory eviction policies for VelocityDB.
+/// Memory eviction policies for Veldis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvictionPolicy {
     /// Do not evict keys. Returns failure/ignores insertions when maxmemory is reached.

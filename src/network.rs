@@ -1,4 +1,4 @@
-//! Multi-Core TCP Network Engine for VelocityDB using Glommio and `io_uring`.
+//! Multi-Core TCP Network Engine for Veldis using Glommio and `io_uring`.
 //!
 //! # Architecture & Pipelining:
 //! - **Thread-per-Core**: Spawns an independent `LocalExecutor` pinned to each online CPU core
@@ -40,7 +40,7 @@ pub static GLOBAL_TOTAL_OPS: AtomicU64 = AtomicU64::new(0);
 /// Global active TCP client connection counter.
 pub static GLOBAL_ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
-/// Default Redis port for VelocityDB.
+/// Default Redis port for Veldis.
 pub const DEFAULT_PORT: u16 = 6379;
 
 /// Default binding address.
@@ -1740,11 +1740,11 @@ impl ServerRuntimeConfig {
     pub fn from_env(bind_addr: &str) -> Self {
         let studio_addr = std::env::var("STUDIO_BIND_ADDR")
             .unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-        let data_dir = std::env::var("VELOCITY_DATA_DIR").unwrap_or_else(|_| ".".to_string());
+        let data_dir = std::env::var("VELDIS_DATA_DIR").unwrap_or_else(|_| ".".to_string());
         let _ = std::fs::create_dir_all(&data_dir);
-        let aof_path = format!("{}/velocitydb.aof", data_dir.trim_end_matches('/'));
+        let aof_path = format!("{}/veldis.aof", data_dir.trim_end_matches('/'));
 
-        let aof_enabled = std::env::var("VELOCITY_APPENDONLY")
+        let aof_enabled = std::env::var("VELDIS_APPENDONLY")
             .map(|v| {
                 let l = v.trim().to_ascii_lowercase();
                 l != "no" && l != "false" && l != "0" && l != "off"
@@ -1754,7 +1754,7 @@ impl ServerRuntimeConfig {
         let aof_sync_mode = if !aof_enabled {
             crate::aof::AofSyncMode::No
         } else {
-            match std::env::var("VELOCITY_AOF_FSYNC")
+            match std::env::var("VELDIS_AOF_FSYNC")
                 .unwrap_or_else(|_| "everysec".to_string())
                 .trim()
                 .to_ascii_lowercase()
@@ -1766,38 +1766,38 @@ impl ServerRuntimeConfig {
             }
         };
 
-        let io_engine = std::env::var("VELOCITY_IO_ENGINE")
+        let io_engine = std::env::var("VELDIS_IO_ENGINE")
             .unwrap_or_else(|_| "epoll".to_string())
             .trim()
             .to_ascii_lowercase();
 
-        let max_connections = std::env::var("VELOCITY_MAX_CONNS")
+        let max_connections = std::env::var("VELDIS_MAX_CONNS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(10_000);
 
-        let max_frame_bytes = std::env::var("VELOCITY_MAX_FRAME_BYTES")
+        let max_frame_bytes = std::env::var("VELDIS_MAX_FRAME_BYTES")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 65_536)
             .unwrap_or(64 * 1024 * 1024);
 
-        let max_memory_bytes = std::env::var("VELOCITY_MAX_MEMORY")
+        let max_memory_bytes = std::env::var("VELDIS_MAX_MEMORY")
             .ok()
             .and_then(|v| parse_memory_limit(&v))
             .unwrap_or(0);
 
-        let eviction_policy = std::env::var("VELOCITY_EVICTION_POLICY")
+        let eviction_policy = std::env::var("VELDIS_EVICTION_POLICY")
             .map(|v| parse_eviction_policy(&v))
             .unwrap_or(crate::db::EvictionPolicy::AllKeysLru);
 
         let tls_config = match (
-            std::env::var("VELOCITY_TLS_CERT").ok().filter(|s| !s.is_empty()),
-            std::env::var("VELOCITY_TLS_KEY").ok().filter(|s| !s.is_empty()),
+            std::env::var("VELDIS_TLS_CERT").ok().filter(|s| !s.is_empty()),
+            std::env::var("VELDIS_TLS_KEY").ok().filter(|s| !s.is_empty()),
         ) {
             (Some(cert), Some(key)) => {
-                let ca = std::env::var("VELOCITY_TLS_CA").ok().filter(|s| !s.is_empty());
+                let ca = std::env::var("VELDIS_TLS_CA").ok().filter(|s| !s.is_empty());
                 match crate::security::load_tls_config_from_files(&cert, &key, ca.as_deref()) {
                     Ok(cfg) => Some(cfg),
                     Err(e) => {
@@ -1868,7 +1868,7 @@ impl ServerContext {
         };
 
         let acl = AclEngine::new();
-        let num_shards = std::env::var("VELOCITY_SHARDS")
+        let num_shards = std::env::var("VELDIS_SHARDS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
@@ -2076,7 +2076,7 @@ pub fn execute_sync_shared(
             return SyncExecOutcome::Continue;
         }
         out.extend_from_slice(
-            b"*14\r\n$6\r\nserver\r\n$10\r\nvelocitydb\r\n$7\r\nversion\r\n$5\r\n1.0.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
+            b"*14\r\n$6\r\nserver\r\n$6\r\nveldis\r\n$7\r\nversion\r\n$5\r\n1.0.0\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
         );
         return SyncExecOutcome::Continue;
     }
@@ -3210,7 +3210,7 @@ pub fn execute_sync_shared(
         let aof_enabled = u8::from(aof.is_enabled());
         let aof_size = aof.total_bytes_written();
         let info = format!(
-            "# Server\r\nvelocitydb_version:1.0.0\r\nmultiplexing_api:io_uring\r\nprocess_id:{}\r\ntcp_port:{port}\r\nuptime_in_seconds:{uptime}\r\n\r\n# Clients\r\nconnected_clients:{active_conns}\r\n\r\n# Memory\r\nused_memory:{used_mem}\r\nmaxmemory:{max_mem}\r\nmem_allocator:mimalloc\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_current_size:{aof_size}\r\n\r\n# Stats\r\ntotal_commands_processed:{total_ops}\r\nevicted_keys:{evictions}\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n",
+            "# Server\r\nveldis_version:1.0.0\r\nmultiplexing_api:io_uring\r\nprocess_id:{}\r\ntcp_port:{port}\r\nuptime_in_seconds:{uptime}\r\n\r\n# Clients\r\nconnected_clients:{active_conns}\r\n\r\n# Memory\r\nused_memory:{used_mem}\r\nmaxmemory:{max_mem}\r\nmem_allocator:mimalloc\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_current_size:{aof_size}\r\n\r\n# Stats\r\ntotal_commands_processed:{total_ops}\r\nevicted_keys:{evictions}\r\n\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Keyspace\r\ndb0:keys={keys},expires=0,avg_ttl=0\r\n",
             std::process::id(),
         );
         write_bulk_out(out, info.as_bytes());
@@ -3570,7 +3570,7 @@ mod linux {
         let hub = PubSubHub::new(); // Isolated local pub/sub registry per core
         let repl_hub = ReplicationHub::new(replication::DEFAULT_REPL_BACKLOG_SIZE);
         let acl_engine = AclEngine::new();
-        let aof_path = format!("velocity_shard_{core_id}.aof");
+        let aof_path = format!("veldis_shard_{core_id}.aof");
         let aof = AofEngine::new(&aof_path, AofSyncMode::EverySec);
 
         // Replay existing AOF data on shard boot
@@ -3587,7 +3587,7 @@ mod linux {
         .detach();
 
         let listener = TcpListener::bind(bind_addr)?;
-        println!("[Core {core_id}] VelocityDB shard online at {bind_addr} via io_uring");
+        println!("[Core {core_id}] Veldis shard online at {bind_addr} via io_uring");
 
         // Core 0 hosts the asynchronous cluster bus on (client_port + 10000)
         if core_id == 0 {
@@ -3676,7 +3676,7 @@ mod linux {
         Fut: std::future::Future<Output = ()> + 'static,
     {
         LocalExecutorBuilder::new(Placement::Fixed(core_id))
-            .name(&format!("velocity-core-{core_id}"))
+            .name(&format!("veldis-core-{core_id}"))
             .spawn(fut_gen)
             .map_err(|e| std::io::Error::other(e.to_string()))
     }
@@ -4119,7 +4119,7 @@ mod linux {
     }
 
     fn run_io_uring_pool(ctx: ServerContext) -> Result<(), Box<dyn std::error::Error>> {
-        let nr_cpus = std::env::var("VELOCITY_SHARDS")
+        let nr_cpus = std::env::var("VELDIS_SHARDS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
@@ -4131,13 +4131,13 @@ mod linux {
 
         let online_cpus = CpuSet::online().ok();
         println!(
-            "Initializing VelocityDB server (io_uring) on {} across {nr_cpus} pinned CPU cores (TLS={}, AOF={:?})...",
+            "Initializing Veldis server (io_uring) on {} across {nr_cpus} pinned CPU cores (TLS={}, AOF={:?})...",
             ctx.config.bind_addr,
             ctx.config.tls_config.is_some(),
             ctx.config.aof_sync_mode
         );
 
-        let spin_us = std::env::var("VELOCITY_SPIN_US")
+        let spin_us = std::env::var("VELDIS_SPIN_US")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
@@ -4758,7 +4758,7 @@ mod linux {
     pub fn run_epoll_server_with_context(
         ctx: ServerContext,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let nr_cpus = std::env::var("VELOCITY_SHARDS")
+        let nr_cpus = std::env::var("VELDIS_SHARDS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
@@ -4769,7 +4769,7 @@ mod linux {
             });
 
         println!(
-            "Initializing VelocityDB server (epoll) on {} across {nr_cpus} worker threads (TLS={}, AOF={:?})...",
+            "Initializing Veldis server (epoll) on {} across {nr_cpus} worker threads (TLS={}, AOF={:?})...",
             ctx.config.bind_addr,
             ctx.config.tls_config.is_some(),
             ctx.config.aof_sync_mode
@@ -4814,7 +4814,7 @@ mod linux {
         })
     }
 
-    /// Launches the full Thread-per-Core TCP server (`io_uring` or `epoll`, controlled via `VELOCITY_IO_ENGINE`).
+    /// Launches the full Thread-per-Core TCP server (`io_uring` or `epoll`, controlled via `VELDIS_IO_ENGINE`).
     pub fn run_server_with_context(ctx: ServerContext) -> Result<(), Box<dyn std::error::Error>> {
         let engine = ctx.config.io_engine.trim().to_ascii_lowercase();
         if engine == "io_uring" || engine == "glommio" {
@@ -4845,7 +4845,7 @@ mod non_linux {
 
     pub fn run_server(bind_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
         println!(
-            "VelocityDB production network engine uses glommio (io_uring) and requires Linux (kernel >= 5.8). \
+            "Veldis production network engine uses glommio (io_uring) and requires Linux (kernel >= 5.8). \
              Requested bind on: {bind_addr} with stack buffer: {STACK_BUFFER_SIZE} bytes."
         );
         Ok(())

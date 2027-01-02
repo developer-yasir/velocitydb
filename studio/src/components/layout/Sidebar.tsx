@@ -78,7 +78,7 @@ export function Sidebar() {
             <div className="flex flex-col">
               <div className="flex items-center gap-1.5">
                 <span className="font-extrabold tracking-wider text-white text-sm">
-                  VELOCITY<span className="text-cyan-400 font-black">DB</span>
+                  VEL<span className="text-cyan-400 font-black">DIS</span>
                 </span>
                 <span className="px-1.5 py-0.2 text-[9px] font-mono font-bold uppercase rounded bg-cyan-950/80 text-cyan-300 border border-cyan-800/60">
                   STUDIO

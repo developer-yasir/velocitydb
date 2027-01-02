@@ -1,4 +1,4 @@
-//! Enterprise Certification & Live Verification Suite for VelocityDB.
+//! Enterprise Certification & Live Verification Suite for Veldis.
 //!
 //! # Verification Objectives:
 //! 1. **Eviction Audit**: Blast the engine with keys exceeding the `maxmemory` limit.
@@ -14,14 +14,14 @@
 
 use std::rc::Rc;
 use std::time::Instant;
-use velocitydb::aof::{AofEngine, AofSyncMode};
-use velocitydb::cluster;
-use velocitydb::db::{EvictionPolicy, LocalCache};
-use velocitydb::network::{self, BatchWriter, TransactionState};
-use velocitydb::parser;
-use velocitydb::pubsub::{self, PubSubHub};
-use velocitydb::replication::ReplicationHub;
-use velocitydb::security::{self, AclEngine, ConnectionAcl};
+use veldis::aof::{AofEngine, AofSyncMode};
+use veldis::cluster;
+use veldis::db::{EvictionPolicy, LocalCache};
+use veldis::network::{self, BatchWriter, TransactionState};
+use veldis::parser;
+use veldis::pubsub::{self, PubSubHub};
+use veldis::replication::ReplicationHub;
+use veldis::security::{self, AclEngine, ConnectionAcl};
 
 /// Number of secure TLS requests to execute end-to-end.
 const TLS_REQUEST_COUNT: usize = 100_000;
@@ -100,7 +100,7 @@ fn get_resident_memory_bytes() -> usize {
 #[test]
 fn test_enterprise_certification_suite() {
     println!("\n================================================================================");
-    println!("     VELOCITYDB ENTERPRISE CERTIFICATION & LIVE VERIFICATION SUITE              ");
+    println!("     VELDIS ENTERPRISE CERTIFICATION & LIVE VERIFICATION SUITE              ");
     println!("================================================================================");
 
     let initial_rss_bytes = get_resident_memory_bytes();
@@ -171,7 +171,7 @@ fn test_enterprise_certification_suite() {
 
     for i in 0..CLUSTER_KEY_COUNT {
         let key = format!("cluster_routing_key_{i}").into_bytes();
-        let slot = velocitydb::db::key_slot(&key);
+        let slot = veldis::db::key_slot(&key);
         let top = cluster::get_topology();
         let decision = top.check_key_slot(slot, false, false);
 
@@ -259,7 +259,7 @@ fn test_enterprise_certification_suite() {
     let mut conn_acl = ConnectionAcl::default();
     let mut txn_state = TransactionState::new();
     let (tx, _rx) = pubsub::local_channel(16);
-    let (repl_tx, _repl_rx) = velocitydb::replication::replica_channel(16);
+    let (repl_tx, _repl_rx) = veldis::replication::replica_channel(16);
     let client_id = 42;
 
     let mut latencies_ns = Vec::with_capacity(TLS_REQUEST_COUNT);
@@ -358,7 +358,7 @@ fn test_enterprise_certification_suite() {
     // -------------------------------------------------------------------------
     println!("\n>>> [Pillar 4/4] Running Master-Replica Asynchronous Replication Verification...");
     let repl_hub = ReplicationHub::new(1024 * 1024);
-    let (sync_tx, mut sync_rx) = velocitydb::replication::replica_channel(16384);
+    let (sync_tx, mut sync_rx) = veldis::replication::replica_channel(16384);
     let replica_id = 888;
     repl_hub.register_replica(replica_id, sync_tx);
     repl_hub.mark_replica_online(replica_id);

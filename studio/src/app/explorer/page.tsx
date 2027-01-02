@@ -15,7 +15,7 @@ import {
   AlertCircle,
   Inbox,
 } from "lucide-react";
-import { KeyRecord, KeyType, IVelocityKey, IApiError } from "@/types";
+import { KeyRecord, KeyType, IVeldisKey, IApiError } from "@/types";
 import { KeyTable } from "@/components/explorer/KeyTable";
 import { KeyDrawer } from "@/components/explorer/KeyDrawer";
 import { NewKeyModal } from "@/components/explorer/NewKeyModal";
@@ -24,7 +24,7 @@ import { API_BASE_URL as API_ROOT } from "@/lib/api-config";
 
 const API_BASE_URL = `${API_ROOT}/api/keys`;
 
-function mapVelocityKeyToRecord(dto: IVelocityKey): KeyRecord {
+function mapVeldisKeyToRecord(dto: IVeldisKey): KeyRecord {
   return {
     key: dto.key,
     type: (dto.key_type.toLowerCase() || "string") as KeyType,
@@ -68,21 +68,21 @@ export default function ExplorerPage() {
           return;
         }
 
-        const data: IVelocityKey[] = await res.json();
-        const mapped = data.map(mapVelocityKeyToRecord);
+        const data: IVeldisKey[] = await res.json();
+        const mapped = data.map(mapVeldisKeyToRecord);
         setKeys(mapped);
 
         if (showFeedback) {
           showSuccess(
             "Keys Synchronized",
-            `Loaded ${mapped.length} records from VelocityDB engine.`
+            `Loaded ${mapped.length} records from Veldis engine.`
           );
         }
       } catch (err: unknown) {
         const msg =
           err instanceof Error
             ? err.message
-            : "Cannot establish connection to VelocityDB REST plane (port 8080)";
+            : "Cannot establish connection to Veldis REST plane (port 8080)";
         showError(
           {
             status: 503,
@@ -146,8 +146,8 @@ export default function ExplorerPage() {
         return;
       }
 
-      const created: IVelocityKey = await res.json();
-      const createdRecord = mapVelocityKeyToRecord(created);
+      const created: IVeldisKey = await res.json();
+      const createdRecord = mapVeldisKeyToRecord(created);
 
       // Prepend to keys table
       setKeys((prev) => [
@@ -220,8 +220,8 @@ export default function ExplorerPage() {
         return false;
       }
 
-      const updated: IVelocityKey = await res.json();
-      const updatedRecord = mapVelocityKeyToRecord(updated);
+      const updated: IVeldisKey = await res.json();
+      const updatedRecord = mapVeldisKeyToRecord(updated);
 
       // Harmonize with server response
       setKeys((prev) =>
@@ -313,7 +313,7 @@ export default function ExplorerPage() {
             </span>
           </div>
           <p className="text-xs text-zinc-400 font-mono mt-1">
-            Real-time key inspector communicating directly with VelocityDB management endpoints on port 8080.
+            Real-time key inspector communicating directly with Veldis management endpoints on port 8080.
           </p>
         </div>
 
@@ -428,7 +428,7 @@ export default function ExplorerPage() {
       {isLoading ? (
         <div className="glass-panel p-16 rounded-2xl flex flex-col items-center justify-center space-y-3 font-mono text-xs">
           <RefreshCw className="w-6 h-6 animate-spin text-cyan-400" />
-          <span className="text-zinc-300 font-bold">Querying VelocityDB Key Space...</span>
+          <span className="text-zinc-300 font-bold">Querying Veldis Key Space...</span>
           <span className="text-zinc-500 text-[11px]">Connecting to http://localhost:8080/api/keys</span>
         </div>
       ) : keys.length === 0 ? (

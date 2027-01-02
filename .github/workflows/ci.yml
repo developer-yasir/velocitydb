@@ -51,10 +51,10 @@ jobs:
       - name: Build & package Linux x86_64 release binary
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         run: |
-          cargo build --release --bin velocitydb
-          strip target/release/velocitydb
-          tar -czvf velocitydb-linux-x86_64.tar.gz -C target/release velocitydb
-          sha256sum velocitydb-linux-x86_64.tar.gz > velocitydb-linux-x86_64.tar.gz.sha256
+          cargo build --release --bin veldis
+          strip target/release/veldis
+          tar -czvf veldis-linux-x86_64.tar.gz -C target/release veldis
+          sha256sum veldis-linux-x86_64.tar.gz > veldis-linux-x86_64.tar.gz.sha256
 
       - name: Publish pre-built binary to latest release
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
@@ -62,9 +62,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest velocitydb-linux-x86_64.tar.gz velocitydb-linux-x86_64.tar.gz.sha256 --clobber
+            gh release upload latest veldis-linux-x86_64.tar.gz veldis-linux-x86_64.tar.gz.sha256 --clobber
           else
-            gh release create latest velocitydb-linux-x86_64.tar.gz velocitydb-linux-x86_64.tar.gz.sha256 \
-              --title "VelocityDB Latest Pre-Built Binary" \
+            gh release create latest veldis-linux-x86_64.tar.gz veldis-linux-x86_64.tar.gz.sha256 \
+              --title "Veldis Latest Pre-Built Binary" \
               --notes "Automated verified Linux x86_64 release build from main (${{ github.sha }})."
           fi

@@ -1,4 +1,4 @@
-//! Blazing-Fast Lock-Free Pub/Sub Messaging Engine for VelocityDB.
+//! Blazing-Fast Lock-Free Pub/Sub Messaging Engine for Veldis.
 //!
 //! # Architecture & Performance Guarantees:
 //! - **Thread-per-Core Shared-Nothing**: Zero cross-thread locks (`Mutex`, `RwLock`, `Arc`).

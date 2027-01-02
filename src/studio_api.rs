@@ -1,4 +1,4 @@
-//! Embedded HTTP & WebSocket Server for VelocityDB Studio (Axum + Tokio)
+//! Embedded HTTP & WebSocket Server for Veldis Studio (Axum + Tokio)
 //!
 //! # Architecture:
 //! - Runs on a dedicated management background thread running Tokio on port 8080 (or `STUDIO_BIND_ADDR`).
@@ -53,7 +53,7 @@ fn default_p50_latency() -> f64 {
 
 impl Default for TelemetryData {
     fn default() -> Self {
-        let num_shards = std::env::var("VELOCITY_SHARDS")
+        let num_shards = std::env::var("VELDIS_SHARDS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
@@ -480,7 +480,7 @@ async fn health_handler(State(state): State<StudioState>) -> Json<HealthResponse
     if let Some(ref ctx) = state.engine {
         Json(HealthResponse {
             status: "ok",
-            service: "velocitydb-studio-api",
+            service: "veldis-studio-api",
             version: env!("CARGO_PKG_VERSION"),
             client_port: ctx.client_port,
             studio_port: ctx.studio_port,
@@ -492,7 +492,7 @@ async fn health_handler(State(state): State<StudioState>) -> Json<HealthResponse
     } else {
         Json(HealthResponse {
             status: "ok",
-            service: "velocitydb-studio-api",
+            service: "veldis-studio-api",
             version: env!("CARGO_PKG_VERSION"),
             client_port: crate::network::DEFAULT_PORT,
             studio_port: 8080,
@@ -801,7 +801,7 @@ async fn handle_ws_telemetry(mut socket: WebSocket, state: StudioState) {
     }
 }
 
-/// Builds the Axum Router for VelocityDB Studio API.
+/// Builds the Axum Router for Veldis Studio API.
 pub fn create_studio_router(state: StudioState) -> Router {
     let cors = match std::env::var("STUDIO_CORS_ORIGIN")
         .ok()
@@ -835,7 +835,7 @@ pub fn create_studio_router(state: StudioState) -> Router {
         .with_state(state)
 }
 
-/// Spawns the VelocityDB Studio HTTP/WebSocket management server on a background OS thread
+/// Spawns the Veldis Studio HTTP/WebSocket management server on a background OS thread
 /// running its own isolated Tokio runtime.
 pub fn spawn_studio_http_server(
     bind_addr: &str,
@@ -846,7 +846,7 @@ pub fn spawn_studio_http_server(
     spawn_studio_server_inner(bind_addr, state)
 }
 
-/// Spawns the VelocityDB Studio HTTP/WebSocket server wired directly to live `ServerContext`.
+/// Spawns the Veldis Studio HTTP/WebSocket server wired directly to live `ServerContext`.
 pub fn spawn_studio_http_server_with_context(
     bind_addr: &str,
     ctx: crate::network::ServerContext,
@@ -860,7 +860,7 @@ pub fn spawn_studio_http_server_with_context(
 fn spawn_studio_server_inner(bind_addr: &str, state: StudioState) -> std::thread::JoinHandle<()> {
     let addr = bind_addr.to_string();
     std::thread::Builder::new()
-        .name("velocitydb-studio-api".to_string())
+        .name("veldis-studio-api".to_string())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -878,7 +878,7 @@ fn spawn_studio_server_inner(bind_addr: &str, state: StudioState) -> std::thread
                 let app = create_studio_router(state);
                 match tokio::net::TcpListener::bind(&addr).await {
                     Ok(listener) => {
-                        println!("VelocityDB Studio API listening on http://{addr}");
+                        println!("Veldis Studio API listening on http://{addr}");
                         if let Err(e) = axum::serve(listener, app).await {
                             eprintln!("Studio HTTP server error: {e}");
                         }
@@ -889,5 +889,5 @@ fn spawn_studio_server_inner(bind_addr: &str, state: StudioState) -> std::thread
                 }
             });
         })
-        .expect("Failed to spawn velocitydb-studio-api OS thread")
+        .expect("Failed to spawn veldis-studio-api OS thread")
 }

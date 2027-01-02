@@ -152,7 +152,7 @@ export default function SettingsPage() {
         </div>
 
         <p className="text-xs font-mono text-zinc-300 leading-relaxed">
-          VelocityDB is permissively open-sourced under the Apache License 2.0 for unrestricted community and commercial deployments, with dedicated enterprise support and SLAs available.
+          Veldis is permissively open-sourced under the Apache License 2.0 for unrestricted community and commercial deployments, with dedicated enterprise support and SLAs available.
         </p>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 font-mono text-xs">
