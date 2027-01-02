@@ -156,7 +156,7 @@ impl StudioKeyStore {
                 "node-02:6380",
                 None,
                 1048,
-                "{\"name\":\"Yasir Saleem\",\"tier\":\"AGPLv3_Enterprise\"}",
+                "{\"name\":\"Yasir Saleem\",\"tier\":\"Apache2_Enterprise\"}",
             ),
             (
                 "{orders:queue}pending_checkouts",

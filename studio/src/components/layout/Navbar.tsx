@@ -208,10 +208,10 @@ export function Navbar() {
           <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin text-cyan-400" : ""}`} />
         </button>
 
-        {/* Dual License / Enterprise Pill */}
+        {/* Open-Source License / Enterprise Pill */}
         <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-zinc-900 border border-zinc-700/60 text-[10px] font-mono text-zinc-300">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-          <span>AGPL v3 / ENTERPRISE</span>
+          <span>APACHE 2.0 / ENTERPRISE</span>
         </div>
       </div>
     </header>

@@ -1,11 +1,11 @@
-# Commercial Licensing
+# Licensing & Enterprise Support
 
-VelocityDB is dual-licensed:
+VelocityDB is open-source software licensed under the permissive **Apache License, Version 2.0**:
 
-1. **Open-Source License (GNU AGPL-3.0):** Free to use under the terms of the [GNU Affero General Public License v3.0](LICENSE). Any network-accessible deployment of a modified version must disclose its corresponding source code under AGPL-3.0.
-2. **Commercial License:** Available for organizations that need to embed or deploy VelocityDB in proprietary, closed-source environments without AGPL-3.0 copyleft requirements.
+1. **Open-Source License (Apache-2.0):** Free for commercial, internal, SaaS, cloud, and proprietary use under the terms of the [Apache License 2.0](LICENSE). There are no copyleft or source-disclosure requirements for embedding or deploying VelocityDB.
+2. **Enterprise Support & Commercial SLA:** Available for organizations seeking dedicated production SLAs, custom cluster architecture consulting, priority bug fixes, or bespoke extensions.
 
-For commercial licensing inquiries, contact:
+For enterprise support inquiries, contact:
 
 - **Maintainer:** Yasir Saleem
 - **Email:** [engyasirkhan383@gmail.com](mailto:engyasirkhan383@gmail.com)

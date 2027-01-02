@@ -66,14 +66,14 @@ run_suite "Redis $(redis-server --version | awk '{print $3}' | tr -d 'v=') (RAM:
 kill "$REDIS_PID" && wait "$REDIS_PID" 2>/dev/null || true
 REDIS_PID=""
 
-"$BIN" --port 16391 --studio-port 18091 --data-dir "$TMP_DIR/vdb_ram" --appendonly no >/dev/null 2>&1 &
+"$BIN" --port 16391 --no-studio --data-dir "$TMP_DIR/vdb_ram" --appendonly no >/dev/null 2>&1 &
 VDB_RAM_PID=$!
 wait_ready 16391
 run_suite "VelocityDB (RAM: --appendonly no)" 16391
 kill "$VDB_RAM_PID" && wait "$VDB_RAM_PID" 2>/dev/null || true
 VDB_RAM_PID=""
 
-"$BIN" --port 16392 --studio-port 18092 --data-dir "$TMP_DIR/vdb_aof" --appendonly yes --appendfsync everysec >/dev/null 2>&1 &
+"$BIN" --port 16392 --no-studio --data-dir "$TMP_DIR/vdb_aof" --appendonly yes --appendfsync everysec >/dev/null 2>&1 &
 VDB_AOF_PID=$!
 wait_ready 16392
 run_suite "VelocityDB (Durable AOF: everysec)" 16392

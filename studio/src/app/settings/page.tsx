@@ -143,16 +143,16 @@ export default function SettingsPage() {
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-cyan-400" />
             <h3 className="text-sm font-black font-mono tracking-tight text-white uppercase">
-              Dual-License &amp; Commercial Enterprise Inquiries
+              Open-Source License &amp; Enterprise Support
             </h3>
           </div>
           <span className="text-[10px] font-mono px-2 py-0.5 rounded uppercase font-bold bg-cyan-950 text-cyan-300 border border-cyan-800">
-            AGPL v3 / Commercial
+            Apache-2.0 / Enterprise
           </span>
         </div>
 
         <p className="text-xs font-mono text-zinc-300 leading-relaxed">
-          VelocityDB is dual-licensed under GNU AGPL v3.0 for open-source use, with commercial licensing available for closed-source deployments.
+          VelocityDB is permissively open-sourced under the Apache License 2.0 for unrestricted community and commercial deployments, with dedicated enterprise support and SLAs available.
         </p>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 font-mono text-xs">
